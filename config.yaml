@@ -1,9 +1,14 @@
 name: "Batmon"
 description: "Monitor various BMS over bluetooth"
 url: https://github.com/fl4p/batmon-ha
-version: "2.28"
+version: "2.35"
 slug: "batmon"
 init: false
+# Seconds the Supervisor waits after SIGTERM before it kills the container. The
+# graceful stop disconnects every BMS, saves state and closes the ESPHome proxy
+# API connections; a killed process leaves its proxy slot taken until the proxy
+# notices, so the next start can be refused (#391). Above S6_KILL_GRACETIME.
+timeout: 30
 host_dbus: true
 apparmor: true
 
@@ -121,6 +126,9 @@ schema:
   mqtt_password: "str?"
   mqtt_broker: "str?"
   mqtt_port: "int(1,65535)?"
+  # also publish each sample, the cell voltages, temperatures and meters as one
+  # JSON object under <device>/json/ (#204)
+  mqtt_json_topics: "bool?"
 
   invert_current: "bool"
   keep_alive: "bool"
@@ -201,6 +209,11 @@ schema:
   # how rarely that gives a value.
   soh_estimator: "bool?"
 
+  # Experimental: per-cell capacity of LiFePO4 packs from the knees of the cell
+  # voltage curves at the end of a full charge and of a deep discharge, shown in
+  # the web GUI only. See doc/Cell Capacity.md.
+  cell_capacity_estimator: "bool?"
+
   # Read the settings of JK BMSes (BLE, JK02_32S protocol, firmware >= 11) and
   # show them in HA. Read-only unless a device sets `settings_write`. See
   # doc/JK-Settings.md.
@@ -209,7 +222,7 @@ schema:
   # Experimental: estimate the cell temperature of packs whose BMS only reports
   # a MOSFET temperature, as a `pack_temp_est` sensor. Room/outdoor topics are
   # MQTT state topics (e.g. from HA's mqtt_statestream); either may be left
-  # out, the estimate then runs on what is there. See bmslib/PACK_TEMP_RC_INTEGRATION.md.
+  # out, the estimate then runs on what is there. See doc/PackTemp.md.
   pack_temp_estimator: "bool?"
   pack_temp_room_topic: "str?"
   pack_temp_outdoor_topic: "str?"

@@ -7,7 +7,7 @@ from aiobmsble import BMSSample
 from bleak import BLEDevice
 
 from bmslib.bms import BmsSample, DeviceInfo
-from bmslib.bt import BtBms, BleakDeviceNotFoundError, ConnectLock, normalize_ble_address
+from bmslib.ble.bt import BtBms, BleakDeviceNotFoundError, ConnectLock, normalize_ble_address
 from bmslib.util import get_logger
 
 logger = get_logger()
@@ -183,9 +183,9 @@ class BMS():
         self._last_sample: Optional[BMSSample] = None
 
         self.is_virtual = False
-        self.verbose_log = False
+        self.verbose_log = bool(kwargs.get('verbose_log'))
 
-        self.connect_time = time.time()
+        self.connect_time = time.monotonic()
 
         from aiobmsble.basebms import BaseBMS
         self.ble_bms: Optional[BaseBMS] = None
@@ -194,12 +194,12 @@ class BMS():
     def client(self):
         return self.ble_bms._client if self.ble_bms else None
 
-    def _notification_handler(self, sender, data: bytes):
-        pass
+    @property
+    def keep_alive(self):
+        return self._keep_alive
 
     def set_keep_alive(self, keep):
         self._keep_alive = keep
-        # self.ble_bms._reconnect = not keep
 
     @property
     def slug(self):
@@ -218,9 +218,6 @@ class BMS():
         if not self._keep_alive and self.is_connected:
             await self.disconnect()
 
-    def __await__(self):
-        return self.__aexit__().__await__()
-
     async def _pair_psk(self) -> None:
         """Bond with the BMS before the aiobmsble driver opens its own connection.
 
@@ -232,7 +229,7 @@ class BMS():
         once its _connect() is under way -- the bond has to be in BlueZ
         beforehand.
 
-        The bond is BlueZ's own Pair(), see bmslib/pairing.py for why
+        The bond is BlueZ's own Pair(), see bmslib/ble/pairing.py for why
         `BleakClient.pair()` cannot do this job. `main.py pair-only` bonds every
         configured device before the add-on starts sampling; this is the
         fallback for a device that was not bonded then (added to the config
@@ -246,7 +243,7 @@ class BMS():
         if self._psk_paired:
             return
 
-        from bmslib.bt import scanner_is_proxy
+        from bmslib.ble.bt import scanner_is_proxy
         if scanner_is_proxy():
             # A proxy can ask its ESPHome node to pair (bleak_esphome's
             # bluetooth_device_pair, firmware >= 2024.3 with the PAIRING feature
@@ -258,7 +255,7 @@ class BMS():
             self._psk_paired = True
             return
 
-        import bmslib.pairing as pairing
+        import bmslib.ble.pairing as pairing
         self._psk_attempts += 1
         try:
             res = await pairing.bond_with_pin(self.address, self._psk,
@@ -327,22 +324,7 @@ class BMS():
             **_bms_config_kwargs(keep_alive=bool(self._keep_alive)),
         )
 
-        # try:
         await self.ble_bms._connect()
-        # except BleakCharacteristicNotFoundError as e:
-        #    from bmslib.util import get_logger
-        #    logger = get_logger()
-        #    from bmslib.bt import enumerate_services
-        #    logger.error('%s Error: %s', self, e)
-        #    await enumerate_services(self.client, logger)
-
-        # await super().connect(**kwargs)
-        # try:
-        #    await super().connect(timeout=6)
-        # except Exception as e:
-        #    self.logger.info("%s normal connect failed (%s), connecting with scanner", self.name, str(e) or type(e))
-        #    await self._connect_with_scanner(timeout=timeout)
-        # await self.start_notify(self.CHAR_UUID, self._notification_handler)
 
     async def disconnect(self):
         if self.ble_bms is not None:

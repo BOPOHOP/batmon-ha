@@ -1,10 +1,14 @@
+import asyncio
 import json
+import math
 
 import pytest
 
 from bmslib.bms import BmsSample
+from bmslib.estimators import cell_capacity
 from bmslib.gui.state import GuiState, GuiStateSink, link_status
 from bmslib.gui import server as gsrv
+from bmslib.test._sampler_helpers import make_sampler
 from bmslib.wire import model, topology
 
 
@@ -156,6 +160,21 @@ def test_link_status_precedence_error_beats_disconnected():
     assert link_status(s, NOW, NOW, 20)['status'] == 'error'
 
 
+def test_link_status_omits_detail_it_does_not_have():
+    """A node can error, or wait on its group, before there is any text to show. The key
+    is then absent rather than null: an unknown scalar is an absent key (wire rule 1).
+    The GUI reads it as `if (link.detail)`, so both render the same."""
+    waiting = link_status(_st(is_virtual=True, last_error_type='GroupNotReady', num_errors=1),
+                          NOW, NOW, 20)
+    assert waiting['status'] == 'waiting' and 'detail' not in waiting
+
+    erroring = link_status(_st(num_errors=1), NOW, NOW, 20)
+    assert erroring['status'] == 'error' and 'detail' not in erroring
+
+    # and it is still there when there is something to say
+    assert link_status(_st(num_errors=1, last_error='boom'), NOW, NOW, 20)['detail'] == 'boom'
+
+
 # ---------------- GuiState / sink ----------------
 
 def test_sink_updates_and_change_tracking():
@@ -175,6 +194,35 @@ def test_sink_updates_and_change_tracking():
     assert doc['nodes']['p1']['cells_mv'] == [3000, 3010]
     # untouched node still renders, with a link status
     assert doc['nodes']['p2']['link']['status'] == 'never'
+
+
+def test_cell_capacity_reaches_the_node_document():
+    st = GuiState(app_version='t', runtime='standalone')
+    st.register_node('p1', kind='pack')
+    sink = GuiStateSink(st)
+    rev = st.revision
+    res = dict(n_top=2, n_bottom=1, n_cycle=1, pack_ah=240.0, pack_sigma=1.0,
+               cells=[dict(ah=241.5, sigma=3.0, bound=False), None, dict(ah=263.0, sigma=0.0, bound=True)])
+    sink.publish_cell_capacity('p1', res)
+    assert st.changed_since(rev) == {'p1'}
+    assert st.state_doc()['data']['nodes']['p1']['cell_capacity'] == res
+    sink.publish_cell_capacity('p1', None)  # estimator disabled: nothing shown
+    assert 'cell_capacity' not in st.state_doc()['data']['nodes']['p1']
+
+
+def test_estimates_reach_the_node_document():
+    st = GuiState(app_version='t', runtime='standalone')
+    st.register_node('p1', kind='pack')
+    sink = GuiStateSink(st)
+    est = dict(soh=dict(qmax=95.2, soh=95.2, capacity=100.0, segments=4, newest_t=1.7e9, limiting_cell=3),
+               cell_resistance=dict(mohm=0.42, windows=12), pack_temp=dict(c=18.3),
+               soc_gauge_error=dict(pp=-4.1, anchor='top', t=1.7e9, bms_soc=95.9, soc=100.0))
+    rev = st.revision
+    sink.publish_estimates('p1', est)
+    assert st.changed_since(rev) == {'p1'}
+    assert st.state_doc()['data']['nodes']['p1']['estimates'] == est
+    sink.publish_estimates('p1', {})  # all withdrawn
+    assert 'estimates' not in st.state_doc()['data']['nodes']['p1']
 
 
 def test_state_never_raises_from_a_bad_update():
@@ -307,3 +355,120 @@ def test_ui_escapes_every_interpolation():
     bad = [l.strip() for l in src.splitlines()
            if '${' in l and 'esc(' not in l and '${cls}' not in l]
     assert not bad, "unescaped interpolation reaching innerHTML: %s" % bad
+
+
+def test_a_sample_in_flight_is_not_an_error():
+    """__call__ counts the cycle as failed until it succeeds; the GUI read that
+    mid-cycle as an error with no detail."""
+    import asyncio
+    from bmslib.sampling import BmsSampler
+    from bmslib.test.test_qmax import _Bms
+    s = BmsSampler(_Bms(), mqtt_client=None, dt_max_seconds=120, expire_after_seconds=60)
+    seen = []
+
+    async def inner():
+        seen.append(link_status(s.status(), None, 0, 0))
+        return object()
+
+    s._sample_inner = inner
+    asyncio.run(s())
+    assert seen[0].get('errors') == 0 and seen[0]['status'] != 'error'
+
+    async def failing():
+        raise RuntimeError('boom')
+
+    s._sample_inner = failing
+    s.num_samples = 1  # else it is 'never'
+    with pytest.raises(RuntimeError):  # the caller handles it
+        asyncio.run(s())
+    st = link_status(s.status(), None, 0, 0)
+    assert st['status'] == 'error' and st['errors'] == 1 and 'boom' in st['detail']
+
+
+# The wire rule (wire/model.py, doc/GUI.md): an unknown SCALAR is an absent key, never
+# null. Only a positional ARRAY may hold a null, because the index is the cell or sensor
+# number and an array cannot have holes. The arrays are declared, so this reads them from
+# the model rather than listing names: extra_desc entries marked array, plus the arrays
+# CellCapacityEstimator.result() emits.
+POSITIONAL_ARRAYS = ({name for name, desc in model.extra_desc.items() if desc.get('array')}
+                     | set(cell_capacity.RESULT_ARRAYS))
+
+
+def _null_violations(node, path=(), positional=False):
+    """Paths where the document carries a null it must not.
+
+    A dict value that is None is always a violation -- that is the scalar case the rule
+    forbids. A list element may be None only when the array it sits in is declared
+    positional, which is checked by the key holding the list, not by the path.
+    """
+    out = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if v is None:
+                out.append(path + (k,))
+            else:
+                out.extend(_null_violations(v, path + (k,), k in POSITIONAL_ARRAYS))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            if v is None:
+                if not positional:
+                    out.append(path + (i,))
+            else:
+                out.extend(_null_violations(v, path + (i,), positional))
+    return out
+
+
+def test_the_document_carries_no_null_scalars():
+    """Driven through a real sampler with every estimator on and no `capacity:` option,
+    which is where the optional fields (capacity, soh) stay unknown. The cell capacity
+    estimator first emitted `capacity: null` here, and `_estimates()` passed `soh: null`
+    through the same way."""
+    st = GuiState(app_version='t', runtime='standalone')
+    st.register_node('fake', kind='pack')
+    sampler = make_sampler(GuiStateSink(st), soh_estimator=True, impedance_estimator=True,
+                           cell_capacity_estimator=True)  # no design_capacity on purpose
+    asyncio.run(sampler())
+
+    doc = st.state_doc()['data']
+    assert doc['nodes']['fake']['values']['voltage'] == 13.0  # the sample did reach the doc
+    offenders = _null_violations(doc)
+    assert offenders == [], 'an unknown scalar must be an absent key, not null: %s' % (offenders,)
+
+
+def test_a_rich_document_may_only_hold_nulls_in_positional_arrays():
+    """The fixture the rule is really about: every array that legitimately has holes, plus
+    the per-cell and per-term values a real pack eventually produces. A NaN probe is a
+    null inside temperatures_c, and top_ah/bottom_ah hold a null per term that is not
+    known yet -- all three are positional. Anything else is a violation."""
+    st = GuiState(app_version='t', runtime='standalone')
+    st.register_node('p1', kind='pack')
+    sink = GuiStateSink(st)
+    sink.publish_sample('p1', BmsSample(13.0, 1.0, temperatures=[20.0, math.nan, 21.0]))
+    sink.publish_voltages('p1', [3300, None, 3302])
+    sink.publish_cell_capacity('p1', dict(
+        n_top=2, n_bottom=1, n_cycle=1, capacity=280.0,
+        cells=[dict(ah=240.0, sigma=1.0, bound=False, soh=85.7, soh_sigma=0.4), None],
+        top_ah=[dict(v=0.5, s=0.1, bound=False), None],
+        bottom_ah=[None, dict(v=-0.4, s=0.2, bound=True)]))
+    # a node that is erroring before it has any error text: link.detail must be absent,
+    # not null (link_status used to set it to None)
+    st.set_status_source(lambda node_id: dict(num_errors=1, num_samples=3))
+
+    doc = st.state_doc()['data']
+    node = doc['nodes']['p1']
+    # the fixture really does carry the nulls the rule has to tolerate
+    assert None in node['temperatures_c'] and None in node['cells_mv']
+    assert None in node['cell_capacity']['top_ah']
+    assert _null_violations(doc) == []
+
+
+def test_estimates_omit_unknown_scalars(monkeypatch):
+    """_estimates() is the other producer of these dicts: it copies fields out of
+    qmax.result(), and on a device without a `capacity:` option soh and capacity are
+    None there. They must arrive as absent keys, not nulls."""
+    sampler = make_sampler(soh_estimator=True)  # no design_capacity: soh/capacity unknown
+    monkeypatch.setattr(type(sampler.qmax), 'result',
+                        lambda self: dict(qmax=271.3, soh=None, capacity=None, segments=3,
+                                          newest_t=None, limiting_cell=None))
+
+    assert sampler._estimates()['soh'] == dict(qmax=271.3, segments=3)

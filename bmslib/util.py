@@ -53,6 +53,16 @@ def summarize_exc(ex) -> str:
     return ' <- '.join(parts)
 
 
+def _no_retry_connector_nag(record):
+    msg = str(record.msg)
+    if 'without bleak-retry-connector' in msg:
+        return False
+    # one INFO line per connect attempt listing the proxy paths; kept with verbose_log
+    if 'connection path(s)' in msg and record.levelno <= logging.INFO:
+        return logging.getLogger().level <= logging.DEBUG
+    return True
+
+
 def get_logger(verbose=False):
     # log_format = '%(asctime)s %(levelname)-6s [%(filename)s:%(lineno)d] %(message)s'
     log_format = '%(asctime)s %(levelname)s [%(module)s] %(message)s'
@@ -63,7 +73,15 @@ def get_logger(verbose=False):
 
     logging.basicConfig(level=level, format=log_format, datefmt='%H:%M:%S')
     logger = logging.getLogger()
-    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    # only ever more verbose: modules call get_logger() at import, some lazily after a
+    # verbose BMS was built, and must not switch its debug output off again
+    logger.setLevel(min(level, logger.level or logging.WARNING))
+
+    # habluetooth nags on every BleakClient.connect() not made through bleak_retry_connector;
+    # batmon retries and backs off itself (sampling.py, BtBms._connect_with_scanner)
+    hb = logging.getLogger('habluetooth.wrappers')
+    if _no_retry_connector_nag not in hb.filters:
+        hb.addFilter(_no_retry_connector_nag)
 
     return logger
 

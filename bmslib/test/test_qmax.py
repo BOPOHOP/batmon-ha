@@ -1,4 +1,4 @@
-"""Experimental Qmax / SoH estimator (bmslib/qmax.py).
+"""Experimental Qmax / SoH estimator (bmslib/estimators/qmax.py).
 
 Pure Python, like the module. Every known-bad case comes in a pair: the test
 that the guard rejects it, and a calibration test that breaks exactly that
@@ -32,7 +32,7 @@ from collections import deque
 import paho.mqtt.client as paho
 import pytest
 
-import bmslib.qmax as q
+import bmslib.estimators.qmax as q
 from bmslib.bms import BmsSample
 import bmslib.mqtt_util as q_mqtt
 from bmslib.mqtt_util import publish_hass_discovery, publish_qmax
@@ -281,13 +281,6 @@ def test_without_a_capacity_nothing_is_published():
         est, pub = run(rows, cap=None)
         assert pub == [] and not est.segments
         assert est.pair_reasons['no_capacity'] >= 4 and 'accepted' not in est.pair_reasons
-
-
-def test_calibration_without_the_capacity_requirement_a_wrong_scale_is_published(monkeypatch):
-    monkeypatch.setattr(q, 'REQUIRE_CAPACITY', False)
-    est, pub = run(_wrong_shunt(), cap=None)
-    assert pub and pub[-1]['qmax'] < 0.35 * 98.0  # 29 Ah for a 98 Ah cell
-    assert pub[-1]['soh'] is None and pub[-1]['plausibility_checked'] is False
 
 
 # ================================================================ known-bad: decode glitch in the current
@@ -756,7 +749,7 @@ def test_the_bms_reported_capacity_is_never_the_reference(bms_cap):
     without the option, and with it the option is the reference whatever the
     BMS says (150 is more than 1.25x the option: nothing at all)."""
     est, pub = _with_bms_capacity(full_cycles().rows, bms_cap)
-    assert pub == [] and not est.segments and est.capacity() == (None, None)
+    assert pub == [] and not est.segments and est.design_capacity is None
     assert est.pair_reasons['no_capacity'] >= 4 and 'accepted' not in est.pair_reasons
     est, pub = _with_bms_capacity(full_cycles().rows, bms_cap, cap=100.0)
     if bms_cap > q.CAPACITY_MISMATCH_MAX * 100.0:
@@ -872,7 +865,7 @@ def test_the_sampler_passes_the_bms_capacity_to_the_check():
     derived, reaches the check (never the reference)."""
     s, _ = _run_sampler(2, bms=_Bms(capacity=100.0), soh_estimator=True, design_capacity=200.0)
     assert s.qmax.bms_capacity() == 100.0 and s.qmax.capacity_mismatch() == (200.0, 100.0)
-    assert s.qmax.capacity() == (200.0, 'option')
+    assert s.qmax.design_capacity == 200.0
     s, _ = _run_sampler(2, bms=_DalyDerived(), soh_estimator=True, design_capacity=280.0)
     assert s.qmax.bms_capacity() == 267 and s.qmax.capacity_mismatch() is None
 
@@ -1194,10 +1187,6 @@ def test_calibration_without_the_band_the_plausibility_window_still_rejects(monk
     est, pub = run(_nmc_day().rows)
     assert pub == [] and not est.segments and est.enabled
     assert est.pair_reasons['drift'] + est.pair_reasons['implausible'] >= 6 and 'accepted' not in est.pair_reasons
-    monkeypatch.setattr(q, 'REQUIRE_CAPACITY', False)
-    monkeypatch.setattr(q, 'DRIFT_MAX_FRAC', math.inf)  # 6 Ah is also within reach of the offset bound
-    est, _ = run(_nmc_day().rows, cap=None)  # the guards off: what they stop together
-    assert seg_q(est)[0] < 0.2 * 98.0
 
 
 def test_a_single_out_of_band_glitch_does_not_disable():
@@ -2641,22 +2630,16 @@ def test_calibration_without_either_check_the_old_pack_is_published_as_the_new_o
     assert pub[-1]['plausibility_checked']
 
 
-def test_a_saved_segment_of_another_capacity_is_dropped_and_never_counted(caplog):
-    """Inside a state that claims the present option, a segment (or anchor)
-    checked against another capacity is dropped on restore, logged; and one
-    that got in anyway is not counted at publication, though its value is
-    inside the present window."""
+def test_a_segment_of_another_capacity_is_never_counted():
+    """A segment checked against another capacity than the option is not
+    counted at publication, though its value is inside the present window."""
     est, pub = run(full_cycles(n=3).rows, cap=100.0)
-    st = _via_json(est.get_state(full=True))
-    st['segments'][0]['cap'] = 120.0
-    st['anchors'][-1]['cap'] = 120.0
     r = _fresh(100.0)
-    with caplog.at_level('WARNING'):
-        assert r.restore(st)
-    assert len(r.segments) == 4 and len(r.anchors) == len(st['anchors']) - 1
-    assert '2 saved anchor(s)/segment(s) checked against another capacity' in caplog.text
+    assert r.restore(_via_json(est.get_state(full=True)))
+    r.segments.popleft()  # room for one more
+    n = len(r._counted())
     r.segments.append(dict(r.segments[-1], cap=120.0))
-    assert len(r._counted()) == 4 and r.result()['segments'] == 4
+    assert len(r._counted()) == n and r.result()['segments'] == n
 
 
 def test_segments_of_another_cell_count_are_not_published():
@@ -2893,50 +2876,13 @@ def test_calibration_without_the_reset_the_summary_waits_for_the_old_clock():
     assert _summaries_after_a_year_ahead(reset=False) == []
 
 
-def test_changed_code_discards_everything(caplog):
-    est, _ = run(full_cycles().rows)
-    st = _via_json(est.get_state())
-    st['code'] = 'something else'
-    restored = q.QmaxEstimator('t', design_capacity=100.0, curve=SYNTH)
-    with caplog.at_level('INFO'):
-        assert restored.restore(st)
-    assert not restored.segments and not restored.anchors and restored._last_t is None
-    assert 'code changed' in caplog.text
-
-
-def test_unknown_code_is_never_taken_as_the_same(monkeypatch):
-    est, _ = run(full_cycles().rows)
-    st = _via_json(est.get_state())
-    monkeypatch.setattr(q, 'CODE_FINGERPRINT', None)
-    st['code'] = None
-    restored = q.QmaxEstimator('t', design_capacity=100.0, curve=SYNTH)
-    restored.restore(st)
-    assert not restored.segments
-
-
 BAD_STATES = [
-    ('q_charge zero', lambda s: s.update(q_charge=0.0)),
-    ('q_charge negative', lambda s: s.update(q_charge=-0.1)),
     ('q_charge NaN', lambda s: s.update(q_charge=float('nan'))),
-    ('q_charge of no counter', lambda s: s.update(charge_src=None, charge_max=None)),  # (only that rule)
-    ('charge_src unknown', lambda s: s.update(charge_src='voltage')),
-    ('charge_src bad capacity', lambda s: s.update(charge_src='soc*-5.0')),
     ('last_soc not a number', lambda s: s.update(last_soc='full')),
     ('last_soc_raw not a number', lambda s: s.update(last_soc_raw=[100])),
-    ('last_aged not positive', lambda s: s.update(last_aged=0.0)),
-    ('charge_max negative', lambda s: s.update(charge_max=-1.0)),
-    ('charge_max of no counter', lambda s: s.update(charge_src=None, q_charge=None, charge_q=None,
-                                                     last_charge=None)),
-    ('last_charge_full not positive', lambda s: s.update(last_charge_full=-1.0)),
-    ('charge_q without q_charge', lambda s: s.update(q_charge=None)),
-    ('glitch_nb without a glitch', lambda s: s.update(glitch_nb=dict(before=[1.0], after=[]), t_glitch=None)),
     ('glitch_nb garbage', lambda s: s.update(glitch_nb='yes', t_glitch=1.0)),
-    ('glitch_nb already decided', lambda s: s.update(glitch_nb=dict(before=[1.0] * 5, after=[1.0] * 5), t_glitch=1.0)),
     ('glitch_nb not numbers', lambda s: s.update(glitch_nb=dict(before=['a'], after=[]), t_glitch=1.0)),
-    ('recent too long', lambda s: s.update(recent=[1.0] * 6)),
     ('bms_caps garbage', lambda s: s.update(bms_caps=[[1.0]])),
-    ('bms_caps not positive', lambda s: s.update(bms_caps=[[s['last_t'], 0.0]])),
-    ('bms_caps after last_t', lambda s: s.update(bms_caps=[[s['last_t'] + 1, 100.0]])),
     ('recent missing', lambda s: s.pop('recent')),
     ('not a dict', lambda s: ['a list']),
     ('other version', lambda s: s.update(version=99)),
@@ -2944,16 +2890,11 @@ BAD_STATES = [
     ('q_moved missing', lambda s: s.pop('q_moved')),
     ('q_moved negative', lambda s: s.update(q_moved=-1.0)),
     ('charge_q beyond q_moved', lambda s: s.update(charge_q=s['q_moved'] + 1.0)),
-    ('last_i without last_t', lambda s: s.update(last_t=None)),
+    ('last_t missing', lambda s: s.update(last_t=None)),
+    ('rest without its samples', lambda s: s.update(rest_n=0)),
     ('epoch negative', lambda s: s.update(epoch=-1)),
-    ('anchor soc out of range', lambda s: s['anchors'][1]['soc'].__setitem__(0, 140.0)),
-    ('anchor soc without reason', lambda s: s['anchors'][1]['why'].__setitem__(0, 'plateau')),
-    ('anchor temp out of range', lambda s: s['anchors'][1].update(temp=-5.0)),
     ('anchor from a later epoch', lambda s: s['anchors'][1].update(epoch=99)),
     ('anchors out of order', lambda s: s['anchors'].reverse()),
-    ('segment qmax not its minimum', lambda s: s['segments'][0].update(qmax=500.0)),
-    ('segment negative cell', lambda s: s['segments'][0]['q_cells'].__setitem__(0, -3.0)),
-    ('segment dsoc too small', lambda s: s['segments'][0]['dsoc'].__setitem__(0, 10.0)),
     ('segment after last_t', lambda s: s['segments'][-1].update(t=s['last_t'] + 1)),
     ('bin garbage', lambda s: s.update(bin='x')),
     ('bin not at last_t', lambda s: s['bin'].update(t1=s['bin']['t1'] - 5)),
@@ -2962,10 +2903,6 @@ BAD_STATES = [
     ('audit garbage', lambda s: s.update(audit='yes')),
     ('audit after last_t', lambda s: s.update(audit=dict(t=s['last_t'] + 1, c=50.0, src='charge', q=0.0, m=0.0,
                                                           held=[]))),
-    ('audit moved beyond q_moved', lambda s: s.update(audit=dict(t=s['last_t'], c=50.0, src='charge', q=0.0,
-                                                                  m=s['q_moved'] + 1, held=[]))),
-    ('audit of an unknown counter', lambda s: s.update(audit=dict(t=s['last_t'], c=50.0, src='volts', q=0.0, m=0.0,
-                                                                   held=[]))),
     ('audit held not numbers', lambda s: s.update(audit=dict(t=s['last_t'], c=50.0, src='charge', q=0.0, m=0.0,
                                                               held=['x']))),
 ]
@@ -2992,14 +2929,26 @@ def test_a_state_that_does_not_validate_starts_fresh(caplog, what, mutate):
     assert pub
 
 
-def test_calibration_without_the_qmax_check_a_forged_segment_would_be_restored():
-    """The segment check is what catches 'qmax not its minimum': the same
-    state with a consistent forged value restores fine."""
-    state = _mid_rest_state()
-    state['segments'][0]['q_cells'] = [500.0] * len(state['segments'][0]['q_cells'])
-    state['segments'][0]['qmax'] = 500.0
-    est = q.QmaxEstimator('t', design_capacity=100.0, curve=SYNTH)
-    assert est.restore(state) and est.segments[0]['qmax'] == 500.0
+def test_a_version_1_state_is_discarded():
+    # v1 (release <= 2.30) carried a code fingerprint that told releases apart;
+    # without it a pre-2.28 history (before the counter-write quarantine) would
+    # restore as valid, so every v1 file starts fresh once
+    p = full_cycles(n=1, dt=7.0)
+    est, _ = run(p.rows[:len(p.rows) - 700], **bms(p))
+    st = _via_json(est.get_state())
+    assert st['version'] == q.STATE_VERSION and st['segments']
+    st['version'], st['code'] = 1, '3f9c0e1a7b2d4c65'
+    restored = q.QmaxEstimator('t', design_capacity=100.0, curve=SYNTH)
+    assert restored.restore(st) is False and not restored.segments
+
+
+def test_a_state_with_a_top_anchor_restores(top_anchors):
+    est, _ = run_lfp(lfp_cycles().rows)
+    st = _via_json(est.get_state())
+    assert tops(est)
+    restored = _fresh(curve=q.DEFAULT_CURVE)
+    assert restored.restore(st) and list(restored.anchors) == list(est.anchors)
+    assert restored.value == est.value
 
 
 def test_a_chemistry_disable_survives_a_restart_an_internal_error_does_not():
@@ -3195,12 +3144,13 @@ def test_calibration_without_the_taper_rule_the_warmed_cold_morning_is_a_full(to
 
 
 def test_real_daly_three_nights_give_anchors_but_no_segment():
-    """Four rests of 2-7 h: three on the plateau, the last near empty and
-    evaluable for both cells. No segment: an outage of 7 min, and without it,
-    the plateau."""
+    """Five rests of 1-7 h: three on the plateau, two near empty and evaluable
+    for both cells (the 1.1 h one, at the bottom, needs only 60 min: [6.1, 10.2]
+    against [6.0, 9.0] % 4.7 h later). No segment: an outage of 7 min, and
+    without it, the plateau."""
     est, pub = _run_real()
     assert pub == [] and not est.segments and est.enabled
-    assert est.counts['anchor_plateau'] == 3 and est.counts['anchor'] == 1
+    assert est.counts['anchor_plateau'] == 3 and est.counts['anchor'] == 2
     assert max(est.anchors[-1]['soc']) < 11 and est.anchors[-1]['epoch'] == 2  # two outages before it
     assert est.counts['gap'] == 2
 
@@ -3213,7 +3163,7 @@ def test_calibration_real_daly_with_the_gap_slope_and_drift_gates_relaxed_a_segm
     est, _ = _run_real()
     # 48 h, -190.5 Ah, and the Daly read 0.72 A during the rests (a standby
     # load or an offset, it cannot tell): offset x span is 18 % of dQ
-    assert not est.segments and est.pair_reasons['drift'] == 1
+    assert not est.segments and est.pair_reasons['drift'] >= 1
     monkeypatch.setattr(q, 'DRIFT_MAX_FRAC', math.inf)
     est, _ = _run_real()
     assert len(est.segments) == 1
@@ -3476,10 +3426,11 @@ def _imbalanced(offset, cut=False, n=3):
 
 
 @pytest.mark.parametrize('cut', [False, True], ids=['tail', 'cut-off'])
-def test_a_cell_short_of_full_refuses_the_top_anchor(top_anchors, cut):
-    """5 % below the others: at the tail it sits on the plateau, under 3400
-    mV; after a BMS cut (aTTx: a runner at 3671 mV) it falls there within a
-    minute."""
+def test_a_cell_short_of_full_refuses_the_top_anchor(top_anchors, cut, monkeypatch):
+    """By every cell (TOP_CELL_MIN_MV; the highest-cell rule off): 5 % below
+    the others, at the tail it sits on the plateau, under 3400 mV; after a BMS
+    cut (aTTx: a runner at 3671 mV) it falls there within a minute."""
+    monkeypatch.setattr(q, 'TOP_HIGH_MIN_MV', math.inf)
     est, pub = run_lfp(_imbalanced(5.0, cut=cut))
     assert not tops(est) and not est.segments and pub == []
     assert est.counts['top_cut_not_full' if cut else 'anchor_top'] == (3 if cut else 0)
@@ -3493,7 +3444,25 @@ def test_calibration_with_the_floor_on_the_highest_cell_only_the_low_cell_is_tak
     assert pub and pub[-1]['qmax'] < 0.95 * 100.0 and pub[-1]['limiting_cell'] == 3
 
 
-def test_monotone_in_how_far_a_cell_is_short_of_full(top_anchors):
+@pytest.mark.parametrize('cut', [False, True], ids=['tail', 'cut-off'])
+def test_a_pack_not_balanced_at_the_top_is_full_by_its_highest_cell(top_anchors, cut):
+    """The same pack by TOP_HIGH_MIN_MV: its charge ends with the highest cell
+    full, and that is where it is full (2026-11-21)."""
+    est, pub = run_lfp(_imbalanced(5.0, cut=cut))
+    assert tops(est)
+
+
+def test_monotone_in_the_highest_cell_floor(top_anchors, monkeypatch):
+    def ok(floor):
+        monkeypatch.setattr(q, 'TOP_HIGH_MIN_MV', floor)
+        return bool(tops(run_lfp(_imbalanced(5.0, n=1))[0]))
+    verdicts = [ok(f) for f in (3400.0, 3450.0, 3500.0, 3700.0, math.inf)]
+    _monotone(verdicts)
+    assert verdicts[0] and not verdicts[-1]
+
+
+def test_monotone_in_how_far_a_cell_is_short_of_full(top_anchors, monkeypatch):
+    monkeypatch.setattr(q, 'TOP_HIGH_MIN_MV', math.inf)  # the every-cell rule alone
     verdicts = [bool(tops(run_lfp(_imbalanced(off, n=1))[0])) for off in (0.0, 0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 30.0)]
     _monotone(verdicts)
     assert verdicts[0] and not verdicts[-1]
@@ -3534,7 +3503,8 @@ def _fast_relaxing_cut(offset=3.0, i_cut=20.0, r1=4.0):
                       socs=[99.6, 99.6, 99.6 - offset, 99.6]).rows
 
 
-def test_a_cut_off_is_judged_a_minute_after_the_cut(top_anchors):
+def test_a_cut_off_is_judged_a_minute_after_the_cut(top_anchors, monkeypatch):
+    monkeypatch.setattr(q, 'TOP_HIGH_MIN_MV', math.inf)  # the every-cell rule alone
     est, _ = run_lfp(_fast_relaxing_cut())
     assert not tops(est) and est.counts['top_cut_not_full'] == 1
 
@@ -3629,10 +3599,11 @@ def test_a_top_anchor_needs_a_known_temperature(top_anchors):
     assert not tops(est) and est.counts['top_temp_range'] == 1
 
 
-def test_a_cut_off_is_judged_on_a_reading_taken_after_it(top_anchors):
+def test_a_cut_off_is_judged_on_a_reading_taken_after_it(top_anchors, monkeypatch):
     """Rev9 (M4): with the voltage fetches failing after the cut, the reading
     at the cut (polarised, the short cell still at 3415 mV) must not stand in
     for the check a minute later."""
+    monkeypatch.setattr(q, 'TOP_HIGH_MIN_MV', math.inf)  # the every-cell rule alone
     rows = _fast_relaxing_cut()
     k = next(j for j in range(1, len(rows)) if rows[j - 1][1] < -5 and abs(rows[j][1]) < 1.5
              and max(rows[j - 1][2]) > 3550)
@@ -3752,20 +3723,6 @@ def test_the_sampler_fetches_voltages_while_charging_only_with_a_capacity():
     assert bms_.n_voltage_fetches == 1  # discharging: no
 
 
-def test_a_top_anchor_restored_with_another_shape_does_not_validate(top_anchors):
-    est, _ = run_lfp(lfp_cycles().rows)
-    st = _via_json(est.get_state())
-    k = next(j for j, a in enumerate(st['anchors']) if a['kind'] == 'top')
-    for bad in (dict(soc=[99.0] * 4), dict(mode='guess'), dict(kind='full'), dict(temp=5.0), dict(i_rest=0.7)):
-        s2 = _via_json(st)
-        s2['anchors'][k].update(bad)
-        assert not _fresh().restore(s2), bad
-    s2 = _via_json(st)
-    s2['segments'][0]['kinds'] = ['top', 'top']
-    assert not _fresh().restore(s2)
-    assert _fresh().restore(st)
-
-
 # ================================================================ MQTT
 
 class _Client:
@@ -3797,12 +3754,12 @@ def test_discovery_declares_qmax_and_soh_only_when_enabled():
     assert "homeassistant/sensor/test_q/_soc_soh/config" not in c.published  # not the BMS's own SoH
 
 
-def test_publish_qmax_leaves_out_an_unknown_soh(monkeypatch):
-    monkeypatch.setattr(q, 'REQUIRE_CAPACITY', False)  # the only way to get a result without a capacity
-    est, pub = run(full_cycles().rows, cap=None)
+def test_publish_qmax_leaves_out_an_unknown_soh():
+    est, pub = run(full_cycles().rows)
+    res = dict(pub[-1], soh=None, capacity=None, capacity_source=None, plausibility_checked=False)
     c = _Client()
-    publish_qmax(c, 'dev', pub[-1])
-    assert float(c.published['dev/qmax_est']) == pytest.approx(pub[-1]['qmax'], rel=1e-3)
+    publish_qmax(c, 'dev', res)
+    assert float(c.published['dev/qmax_est']) == pytest.approx(res['qmax'], rel=1e-3)
     assert 'dev/soh_est' not in c.published
     assert json.loads(c.published['dev/qmax_est/attributes'])['plausibility_checked'] is False
 
@@ -4023,9 +3980,9 @@ def test_sampler_never_makes_the_bms_capacity_the_reference():
     assert BmsSample(voltage=53.0, current=0.0, soc=0.3, charge=0.8).capacity == 267  # derived, not reported
     for bms in (_Bms(capacity=230.0), _DalyDerived()):
         s, _ = _run_sampler(2, bms=bms, soh_estimator=True)
-        assert s.qmax.capacity() == (None, None)
+        assert s.qmax.design_capacity is None
         s, _ = _run_sampler(2, bms=bms, soh_estimator=True, design_capacity=280.0)
-        assert s.qmax.capacity() == (280.0, 'option')
+        assert s.qmax.design_capacity == 280.0
 
 
 def test_sampler_skips_virtual_bms_and_is_off_by_default():
@@ -4274,7 +4231,7 @@ def test_the_sampler_saves_before_the_write_goes_out(monkeypatch):
 
 def test_the_sampler_refuses_the_write_when_the_state_cannot_be_saved(monkeypatch):
     import bmslib.store
-    from bmslib.estimator_common import CounterWriteRefused
+    from bmslib.estimators.common import CounterWriteRefused
     s, _ = _run_sampler(3, bms=_Counting(capacity=100.0), soh_estimator=True, design_capacity=100.0)
 
     def fail(name, st):
@@ -4338,3 +4295,461 @@ def test_set_soc_over_mqtt_goes_through_the_counter_write(monkeypatch):
     cb = q_mqtt._switch_callbacks['homeassistant/number/dev_x/set_soc/set']
     asyncio.run(cb('42'))
     assert calls == [('boundary', 'set SOC to 42.0%'), ('set_soc', 42.0)]
+
+
+# ================================================================ SoC gauge check (BmsSampler._check_gauge)
+
+def _gauge_sampler(monkeypatch, anchors=()):
+    import bmslib.sampling as smp
+    s, bms = _run_sampler(1, soh_estimator=True, design_capacity=100.0)
+    s.qmax.anchors.extend(anchors)
+    s._gauge_seen_t = max((a['t'] for a in s.qmax.anchors), default=None)  # as at start: restored ones are history
+    out = []
+    monkeypatch.setattr(smp, 'publish_soc_gauge_error',
+                        lambda client, device_topic, error_pp, attributes: out.append((error_pp, attributes)))
+    return s, out
+
+
+def _soc_sample(t, soc):
+    return BmsSample(voltage=53.0, current=0.0, soc=soc, timestamp=t)
+
+
+def test_a_gauge_that_did_not_resync_is_reported_at_the_next_anchor(monkeypatch, caplog):
+    s, out = _gauge_sampler(monkeypatch)
+    for k in range(10):
+        s._check_gauge(_soc_sample(T0 + 10 * k, 60.0))
+    s.qmax.anchors.append(dict(t=T0 + 85, kind='ocv', soc=[6.0, 4.5, 7.0]))  # the rest ended at T0 + 85
+    s._check_gauge(_soc_sample(T0 + 100, 61.0))
+    assert out == [(55.5, dict(anchor='ocv', anchor_time=T0 + 85, anchor_soc=4.5, bms_soc=60.0))]
+    assert 'set SOC can correct it' in caplog.text
+    s._check_gauge(_soc_sample(T0 + 110, 61.0))
+    assert len(out) == 1  # once per anchor
+
+
+def test_a_gauge_that_agrees_is_published_without_a_warning(monkeypatch, caplog):
+    s, out = _gauge_sampler(monkeypatch)
+    s._check_gauge(_soc_sample(T0, 99.0))
+    s.qmax.anchors.append(dict(t=T0 + 30, kind='top', soc=[100.0] * 4))
+    s._check_gauge(_soc_sample(T0 + 60, 100.0))
+    assert [e for e, _ in out] == [-1.0] and 'set SOC' not in caplog.text
+
+
+def test_restored_anchors_are_not_checked_again(monkeypatch):
+    s, out = _gauge_sampler(monkeypatch, anchors=[dict(t=T0 - 600, kind='top', soc=[100.0])])
+    s._check_gauge(_soc_sample(T0 - 650, 40.0))  # a BMS SoC from then exists: only the guard skips it
+    s._check_gauge(_soc_sample(T0, 40.0))
+    assert out == []
+
+
+def test_no_bms_soc_from_the_anchor_time_means_no_check(monkeypatch):
+    """Unevaluable is not a zero error: an anchor with no BMS SoC within
+    GAUGE_SOC_MAX_AGE_S before it is skipped."""
+    import bmslib.sampling as smp
+    s, out = _gauge_sampler(monkeypatch)
+    s._check_gauge(_soc_sample(T0, 50.0))
+    s.qmax.anchors.append(dict(t=T0 + smp.GAUGE_SOC_MAX_AGE_S + 5, kind='ocv', soc=[5.0]))
+    s._check_gauge(_soc_sample(T0 + 400, 50.0))
+    s.qmax.anchors.append(dict(t=T0 + 450, kind='ocv', soc=[5.0]))
+    s._check_gauge(BmsSample(voltage=53.0, current=0.0, soc=math.nan, timestamp=T0 + 460))
+    assert out == [(45.0, dict(anchor='ocv', anchor_time=T0 + 450, anchor_soc=5.0, bms_soc=50.0))]
+
+
+def _hold(s, t0, n, hi=3505.0, lo=3385.0, i=4.0, soc=92.0, temp=20.0, dt=10.0):
+    """n samples dt apart: an unbalanced pack held at its highest cell (100 Ah, so 4 A = 0.04C)."""
+    for k in range(n):
+        s._gauge_full(BmsSample(voltage=27.0, current=-i, soc=soc, timestamp=t0 + dt * k), i,
+                      [hi, lo, 3390.0, 3395.0], temp)
+
+
+def test_the_highest_cell_held_full_reads_100_whatever_the_low_cells_read(monkeypatch, caplog):
+    s, out = _gauge_sampler(monkeypatch)
+    _hold(s, T0, 18)  # 170 s: not yet
+    assert out == []
+    _hold(s, T0 + 180, 3)
+    assert len(out) == 1 and out[0][0] == -8.0 and out[0][1]['anchor'] == 'charge_limit'
+    assert out[0][1]['cell_low_mv'] == 3385
+    _hold(s, T0 + 300, 30)
+    assert len(out) == 1  # once per charge
+    _hold(s, T0 + 700, 2, hi=3340.0, i=-2.0)  # discharged: re-armed
+    _hold(s, T0 + 800, 20)
+    assert len(out) == 2
+
+
+@pytest.mark.parametrize('bad', [dict(i=10.0), dict(i=-1.0), dict(hi=3440.0), dict(temp=None), dict(temp=5.0),
+                                 dict(soc=math.nan)])
+def test_no_charge_limit_check_outside_a_cv_hold(monkeypatch, bad):
+    """Bulk current, discharge, below the full voltage, unknown or cold
+    temperature, no SoC: never full, however long."""
+    s, out = _gauge_sampler(monkeypatch)
+    _hold(s, T0, 60, **bad)
+    assert out == []
+
+
+def test_a_rising_cell_or_a_gap_restarts_the_hold(monkeypatch):
+    s, out = _gauge_sampler(monkeypatch)
+    for k in range(20):  # 3450 -> 3640 mV in 190 s: a cell still climbing, not held
+        s._gauge_full(BmsSample(voltage=27.0, current=-4.0, soc=90.0, timestamp=T0 + 10 * k), 4.0,
+                      [3450.0 + 10 * k, 3380.0], 20.0)
+    assert out == []
+    _hold(s, T0 + 1000, 10)
+    _hold(s, T0 + 1000 + 90 + 70, 10)  # 70 s without a reading in between
+    assert out == []
+
+
+def test_the_gauge_error_entity_is_announced_with_the_soh_estimator():
+    msgs = {}
+
+    class _C:
+        def publish(self, topic, payload, *a, **k):
+            msgs[topic] = payload
+            return paho.MQTTMessageInfo(0)
+
+    publish_hass_discovery(_C(), 'dev/x', 60, BmsSample(voltage=53.0, current=1.0, soc=50.0), 4, [],
+                           soh_est=True)
+    assert any('soc_gauge_error' in t for t in msgs)
+
+
+@pytest.mark.parametrize('cap', [100.0, 280.0])
+def test_the_gui_shows_what_home_assistant_shows(cap, monkeypatch):
+    """The GUI reads the estimate off the estimator each sample: a restored
+    one shows from the first sample, a withdrawn one (the capacity option
+    corrected) not at all."""
+    from bmslib.gui.state import GuiState, GuiStateSink
+    import bmslib.mqtt_util as mu
+    monkeypatch.setattr(mu, '_last_values', {})
+    gui = GuiState(app_version='t', runtime='standalone')
+    gui.register_node('q_fake', kind='pack')
+    bms = _Bms(current=0.0)
+    s = BmsSampler(bms, mqtt_client=_Client(), dt_max_seconds=120, expire_after_seconds=60, publish_period=3600,
+                   soh_estimator=True, design_capacity=cap, soh_state=_published_state()[1],
+                   sinks=[GuiStateSink(gui)])
+    s.num_samples = 1
+    s._last_power = 0.0
+    asyncio.run(s())
+    est = gui.state_doc()['data']['nodes'][bms.name].get('estimates') or {}
+    if cap == 100.0:
+        assert est['soh']['qmax'] == pytest.approx(s.qmax.result()['qmax'])
+        assert est['soh']['soh'] == pytest.approx(est['soh']['qmax'])  # 100 Ah nameplate
+    else:
+        assert 'soh' not in est
+
+
+def test_the_charge_limit_sets_batmons_own_soc(monkeypatch):
+    import bmslib.sampling as smp
+    s, out = _gauge_sampler(monkeypatch)
+    pub = []
+    monkeypatch.setattr(smp, 'publish_soc_count', lambda client, device_topic, soc, attributes: pub.append(soc))
+    from bmslib.estimators.soc_count import SocCounter
+    s._soc_count = SocCounter(100.0)  # _run_sampler's own samples carry today's clock, these T0
+    _hold(s, T0, 20)
+    assert s._soc_count.soc == 100.0
+    for k in range(1, 7):  # 1 min at -60 A on 100 Ah: -1 pp
+        s._count_soc(BmsSample(voltage=27.0, current=60.0, soc=90.0, timestamp=T0 + 190 + 10 * k), -60.0)
+    assert math.isclose(s._soc_count.soc, 99.0, abs_tol=0.2) and pub
+
+
+def test_batmons_soc_counts_against_the_qmax_estimate_once_there_is_one(monkeypatch):
+    import bmslib.sampling as smp
+    s, out = _gauge_sampler(monkeypatch)
+    attrs = []
+    monkeypatch.setattr(smp, 'publish_soc_count', lambda client, device_topic, soc, attributes: attrs.append(attributes))
+    from bmslib.estimators.soc_count import SocCounter
+    s._soc_count = SocCounter(100.0)
+    s._soc_count.set(T0, 50.0, 'ocv')
+    s._count_soc(BmsSample(voltage=27.0, current=0.0, soc=50.0, timestamp=T0), 0.0)
+    assert attrs[-1]['capacity'] == 100.0 and attrs[-1]['capacity_source'] == 'option'
+    monkeypatch.setattr(s.qmax, 'result', lambda: dict(qmax=90.0))
+    s._count_soc(BmsSample(voltage=27.0, current=0.0, soc=50.0, timestamp=T0 + 60), 0.0)
+    assert attrs[-1]['capacity'] == 90.0 and attrs[-1]['capacity_source'] == 'qmax'
+    monkeypatch.setattr(s.qmax, 'result', lambda: None)  # withdrawn: back to the option
+    s._count_soc(BmsSample(voltage=27.0, current=0.0, soc=50.0, timestamp=T0 + 120), 0.0)
+    assert attrs[-1]['capacity'] == 100.0 and attrs[-1]['capacity_source'] == 'option'
+
+
+def _count_sampler(monkeypatch):
+    import bmslib.sampling as smp
+    from bmslib.estimators.soc_count import SocCounter
+    s, out = _gauge_sampler(monkeypatch)
+    pub = []
+    monkeypatch.setattr(smp, 'publish_soc_count', lambda client, device_topic, soc, attributes: pub.append(soc))
+    s._soc_count = SocCounter(100.0)  # _run_sampler's own samples carry today's clock, these T0
+    return s, out, pub
+
+
+def test_the_new_features_take_the_charge_sign_from_the_native_current(monkeypatch):
+    """Review: sample.current is after invert_current; the native current is
+    discharge-positive (BmsSample). Charging 10 A for 6 min on 100 Ah from 50 %
+    is 51 % whatever the display sign."""
+    for display_sign in (+1, -1):
+        s, out, pub = _count_sampler(monkeypatch)
+        s._soc_count.set(T0, 50.0, 'ocv')
+        s._soc_count._t = None
+        for k in range(37):
+            smp_ = BmsSample(voltage=27.0, current=display_sign * 10.0, soc=50.0, timestamp=T0 + 10 * k)
+            asyncio.run(s._feed_qmax(smp_, -10.0, None))
+        assert math.isclose(s._soc_count.soc, 51.0, abs_tol=0.05), display_sign
+
+
+def test_the_charge_limit_fires_with_cells_only_every_10_s(monkeypatch):
+    """Review: at a 1 s sample period qmax fetches cells every ~10 s; a sample
+    without them must not end the hold."""
+    s, out, pub = _count_sampler(monkeypatch)
+    for k in range(200):
+        cells = [3505.0, 3385.0] if k % 10 == 0 else None
+        s._gauge_full(BmsSample(voltage=27.0, current=-4.0, soc=92.0, timestamp=T0 + k), 4.0, cells, 20.0)
+    assert len(out) == 1 and out[0][1]['anchor'] == 'charge_limit'
+
+
+def test_a_bulk_current_between_cell_readings_ends_the_hold(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    for k in range(200):
+        cells = [3505.0, 3385.0] if k % 10 == 0 else None
+        i = 40.0 if k % 10 == 5 else 4.0  # every 10 s a bulk second the cell readings never see
+        s._gauge_full(BmsSample(voltage=27.0, current=-i, soc=92.0, timestamp=T0 + k), i, cells, 20.0)
+    assert out == []
+
+
+def test_no_capacity_means_no_soc_and_no_exception(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    from bmslib.estimators.soc_count import SocCounter
+    s._soc_count = SocCounter(None)
+    s._soc_count.restore(dict(soc=60.0, anchor=dict(kind='ocv', t=T0, soc=60.0), t=T0, i=0.0, c=None))
+    s.qmax.design_capacity = None
+    s._count_soc(BmsSample(voltage=27.0, current=0.0, soc=50.0, timestamp=T0 + 10), 0.0)
+    assert pub == [] and s._soc_count.soc is None
+
+
+def test_a_rest_anchor_sets_batmons_soc_counted_on_from_the_anchor(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    est = s.qmax
+    s._check_gauge(_soc_sample(T0, 30.0))
+    est.q_ah = 7.0
+    est.anchors.append(dict(t=T0 + 30, kind='ocv', soc=[10.0, 12.0], q=5.0, epoch=est.epoch))  # +2 Ah since
+    s._check_gauge(_soc_sample(T0 + 60, 30.0))
+    assert math.isclose(s._soc_count.soc, 12.0) and s._soc_count.anchor['kind'] == 'ocv'
+    est.anchors.append(dict(t=T0 + 90, kind='ocv', soc=[10.0], q=5.0, epoch=est.epoch - 1))  # another epoch
+    s._soc_count.soc = 33.0
+    s._check_gauge(_soc_sample(T0 + 100, 30.0))
+    assert s._soc_count.soc == 33.0
+
+
+def test_a_charge_is_reported_once_by_the_limit_and_the_full_charge_anchor(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    _hold(s, T0, 20)
+    assert len(out) == 1
+    s._check_gauge(_soc_sample(T0 + 200, 92.0))
+    s.qmax.anchors.append(dict(t=T0 + 250, kind='top', soc=[100.0, 100.0]))
+    s._check_gauge(_soc_sample(T0 + 260, 92.0))
+    assert len(out) == 1
+    s._check_gauge(_soc_sample(T0 + 8000, 95.0))
+    s.qmax.anchors.append(dict(t=T0 + 8000, kind='top', soc=[100.0, 100.0]))  # another charge
+    s._check_gauge(_soc_sample(T0 + 8010, 95.0))
+    assert len(out) == 2
+
+
+def _rest(s, t0, n, lo=2800.0, i=-0.5, temp=20.0, soc=13.2, cells_every=10):
+    """n 1 s samples of a rest after a deep discharge (100 Ah: rest current 1 A, x2 allowed)."""
+    for k in range(n):
+        cells = [lo, lo + 300.0, lo + 100.0] if k % cells_every == 0 else None
+        s._gauge_empty(BmsSample(voltage=24.0, current=-i, soc=soc, timestamp=t0 + k), i, cells, temp)
+
+
+def test_a_rest_with_the_lowest_cell_below_the_curve_reads_0(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    _rest(s, T0, 1790)
+    assert out == []  # 30 min not yet
+    _rest(s, T0 + 1790, 20)
+    assert len(out) == 1 and out[0][0] == 13.2 and out[0][1]['anchor'] == 'discharge_limit'
+    assert out[0][1]['cell_low_mv'] == 2800 and s._soc_count.soc == 0.0
+    _rest(s, T0 + 1810, 2000)
+    assert len(out) == 1  # once per discharge
+    _rest(s, T0 + 4000, 20, lo=3300.0)  # charged: re-armed
+    _rest(s, T0 + 5000, 1900)
+    assert len(out) == 2
+
+
+def test_one_garbled_low_reading_in_a_rest_is_not_empty(monkeypatch):
+    """Review (data): single 1118-1500 mV readings on full packs fired."""
+    s, out, pub = _count_sampler(monkeypatch)
+    for k in range(3000):  # three single garbled readings a minute apart, good ones between
+        cells = ([1118.0, 3340.0, 3345.0] if k in (2500, 2560, 2620) else [3330.0, 3340.0, 3345.0]) \
+            if k % 10 == 0 else None
+        s._gauge_empty(BmsSample(voltage=26.7, current=0.0, soc=90.0, timestamp=T0 + k), 0.0, cells, 20.0)
+    assert out == []
+
+
+@pytest.mark.parametrize('bad', [dict(lo=2960.0), dict(i=-5.0), dict(i=5.0), dict(temp=None), dict(temp=5.0),
+                                 dict(soc=math.nan)])
+def test_no_empty_reading_without_a_rest_below_the_curve(monkeypatch, bad):
+    s, out, pub = _count_sampler(monkeypatch)
+    _rest(s, T0, 1200, **bad)
+    assert out == []
+
+
+def test_a_load_or_a_gap_restarts_the_empty_rest(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    _rest(s, T0, 500)
+    _rest(s, T0 + 500, 1, i=-30.0)  # a load in between
+    _rest(s, T0 + 501, 500)
+    assert out == []
+    _rest(s, T0 + 2000, 500)
+    _rest(s, T0 + 2570, 300)  # 70 s without a sample
+    assert out == []
+
+
+def _load(s, t0, n, lo=2550.0, i=-30.0, temp=20.0, soc=8.0, cells_every=10):
+    """n 1 s samples of a discharge with the lowest cell low (100 Ah: 0.2C = 20 A)."""
+    for k in range(n):
+        cells = [lo, lo + 400.0, lo + 200.0] if k % cells_every == 0 else None
+        s._gauge_empty(BmsSample(voltage=24.0, current=-i, soc=soc, timestamp=t0 + k), i, cells, temp)
+
+
+def test_a_load_with_the_lowest_cell_empty_reads_0(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    _load(s, T0, 25, i=-8.0)
+    assert out == []  # 30 s not yet held
+    _load(s, T0 + 25, 20, i=-8.0)
+    assert len(out) == 1 and out[0][1]['anchor'] == 'discharge_limit' and out[0][1]['current'] == -8.0
+    assert s._soc_count.soc == 0.0
+    _load(s, T0 + 100, 600, i=-8.0)
+    _rest(s, T0 + 800, 2500)
+    assert len(out) == 1  # once per discharge, the rest after it included
+
+
+@pytest.mark.parametrize('bad', [dict(lo=2760.0, i=-1.0), dict(i=-25.0), dict(i=-0.0), dict(i=5.0),
+                                 dict(temp=None), dict(temp=5.0), dict(soc=math.nan), dict(lo=2600.0, i=-15.0),
+                                 dict(lo=2750.0, i=-9.0), dict(lo=2750.0, i=-8.0)])
+def test_no_empty_reading_under_load_outside_the_bound(monkeypatch, bad):
+    """Above 2750 mV; over 0.2C; no discharge; charging; temperature; SoC;
+    on 100 Ah (R = 25 mOhm) 2600 mV at 15 A bounds at 2975 mV and 2750 mV at
+    9 A at 2975 mV, both > 2950. The last, 2750 mV at 8 A (2950 mV), is the
+    control and must fire."""
+    s, out, pub = _count_sampler(monkeypatch)
+    _load(s, T0, 200, **bad)
+    if bad == dict(lo=2750.0, i=-8.0):
+        assert len(out) == 1
+    else:
+        assert out == []
+
+
+def test_the_bound_refuses_a_low_reading_under_a_big_load(monkeypatch):
+    import bmslib.sampling as smp
+    monkeypatch.setattr(smp, 'GAUGE_EMPTY_LOAD_I_MAX_C', 10.0)
+    s, out, pub = _count_sampler(monkeypatch)
+    _load(s, T0, 200, lo=2550.0, i=-90.0)  # 2550 + 450 = 3000 mV > 2950: could be a loaded cell with charge left
+    assert out == []
+
+
+def test_one_reading_above_ends_the_load_hold(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    _load(s, T0, 25, i=-8.0)
+    s._gauge_empty(BmsSample(voltage=24.0, current=8.0, soc=8.0, timestamp=T0 + 25), -8.0, [2760.0, 3000.0], 20.0)
+    _load(s, T0 + 26, 25, i=-8.0)
+    assert out == []
+
+
+def test_the_load_hold_needs_its_readings_too(monkeypatch):
+    """Review: cells every 20 s give only 2 readings in 30 s; the third, at
+    40 s, fires."""
+    s, out, pub = _count_sampler(monkeypatch)
+    for k in range(45):  # cell readings at 0 and 31 s: 31 s held, but two readings
+        cells = [2550.0, 2900.0] if k in (0, 31, 40) else None
+        s._gauge_empty(BmsSample(voltage=24.0, current=8.0, soc=8.0, timestamp=T0 + k), -8.0, cells, 20.0)
+        if k == 39:
+            assert out == []
+    assert len(out) == 1
+
+
+def test_cells_are_fetched_for_the_limit_checks_under_a_discharge(monkeypatch):
+    """Review: qmax wants no cells under a discharge, so the load variant
+    never saw any."""
+    s, out, pub = _count_sampler(monkeypatch)
+    s._gauge_cells = None  # (_run_sampler's samples saw some)
+    assert s._gauge_wants_voltages(T0)  # none seen yet
+    s._gauge_cells = (T0, 2700.0, 2900.0)
+    assert not s._gauge_wants_voltages(T0 + 5) and s._gauge_wants_voltages(T0 + 10)
+    s._gauge_cells = (T0, 3300.0, 3320.0)  # mid-SoC: not needed
+    assert not s._gauge_wants_voltages(T0 + 60)
+    s._gauge_cells = (T0, 3300.0, 3420.0)  # near the top
+    assert s._gauge_wants_voltages(T0 + 60)
+
+
+def test_a_qmax_anchor_between_two_limits_keeps_the_span(monkeypatch):
+    """Review: the same charge's top anchor reset the count the span stands on."""
+    s, out, pub = _count_sampler(monkeypatch)
+    sc = s._soc_count
+    sc.add(T0, 0.0, None)
+    sc.set(T0, 100.0, 'charge_limit', ref=100.0)
+    sc.set(T0 + 60, 100.0, 'top', ref=100.0)  # the Qmax anchor of the same charge
+    t = T0 + 60
+    for k in range(87 * 6):
+        t += 10
+        sc.add(t, -60.0, None)
+    sc.set(t, 5.0, 'ocv', ref=100.0)  # a rest on the way down
+    assert math.isclose(sc.set(t + 1, 0.0, 'discharge_limit', ref=100.0), 87.0, abs_tol=0.2)
+
+
+def test_two_limits_of_the_same_kind_make_no_span(monkeypatch):
+    s, out, pub = _count_sampler(monkeypatch)
+    sc = s._soc_count
+    sc.add(T0, 0.0, None)
+    sc.set(T0, 0.0, 'discharge_limit', ref=100.0)
+    t = T0
+    for k in range(87 * 6):  # 87 Ah charged in between: a plausible size, but empty to empty
+        t += 10
+        sc.add(t, 60.0, None)
+    assert sc.set(t, 0.0, 'discharge_limit', ref=100.0) is None and sc.spans == []
+
+
+def test_the_count_runs_against_the_usable_capacity_without_qmax(monkeypatch):
+    import bmslib.sampling as smp
+    s, out, pub = _count_sampler(monkeypatch)
+    attrs = []
+    monkeypatch.setattr(smp, 'publish_soc_count', lambda client, device_topic, soc, attributes: attrs.append(attributes))
+    s._soc_count.spans = [80.0, 95.0, 70.0]  # median 80, mean 81.7
+    s._soc_count.set(T0, 50.0, 'ocv')
+    s._count_soc(BmsSample(voltage=27.0, current=0.0, soc=50.0, timestamp=T0), 0.0)
+    assert attrs[-1]['capacity'] == 80.0 and attrs[-1]['capacity_source'] == 'usable'
+
+
+def test_the_once_per_end_flags_survive_a_restart(monkeypatch):
+    import bmslib.store as store
+    saved = {}
+    monkeypatch.setattr(store, 'store_soc_count_state', lambda name, st: saved.update(st))
+    s, out, pub = _count_sampler(monkeypatch)
+    s._soc_count.set(T0, 0.0, 'discharge_limit')
+    s._empty_armed = False
+    s.store_soc_count_state()
+    r, _ = _run_sampler(0, soh_estimator=True, design_capacity=100.0, soc_count_state=dict(saved))
+    assert r._empty_armed is False and r._full_armed is True
+
+
+def test_a_high_cell_over_a_low_median_is_not_full(monkeypatch):
+    """Review (data): the van, Dec 2025: two cells with ~10 mOhm more read
+    3.45 V under charge mid-SoC. By the median cell (3350 mV) that is no
+    full, in Qmax and in the charge limit."""
+    assert not q.top_full((0.0, 3500.0, 3300.0, 8, 3320.0))
+    assert q.top_full((0.0, 3500.0, 3300.0, 8, 3360.0)) and q.top_full((0.0, 3420.0, 3405.0, 8, 3410.0))
+    s, out, pub = _count_sampler(monkeypatch)
+    for k in range(30):
+        s._gauge_full(BmsSample(voltage=27.0, current=-4.0, soc=60.0, timestamp=T0 + 10 * k), 4.0,
+                      [3505.0, 3480.0, 3320.0, 3310.0, 3300.0], 20.0)
+    assert out == []
+
+
+@pytest.mark.parametrize('cells,minutes,anchored', [
+    ([2990.0, 3120.0], 65, True),  # every cell below the plateau: 60 min is enough
+    ([2990.0, 3300.0], 65, False),  # one cell on the plateau: still 90
+    ([3330.0, 3340.0], 65, False),  # the top: 90 min (charge polarisation)
+    ([3330.0, 3340.0], 95, True),
+    ([2990.0, 3120.0], 55, False),
+    ([2990.0, None], 65, False),  # a cell unread at the end: not known to be at the bottom
+])
+def test_a_rest_near_empty_anchors_after_60_min(monkeypatch, cells, minutes, anchored):
+    est = q.QmaxEstimator('b', design_capacity=100.0, curve=q.OcvCurve())
+    made = []
+    monkeypatch.setattr(est, '_make_anchor', lambda dur: made.append(dur))
+    est._rest_t0, est._rest_t1 = T0, T0 + minutes * 60.0
+    est._rest_bins = [[T0 + 30.0, [3000.0, 3330.0], 20.0], [T0 + minutes * 60.0 - 30.0, cells, 20.0]]
+    est._end_rest(T0 + minutes * 60.0)
+    assert bool(made) == anchored

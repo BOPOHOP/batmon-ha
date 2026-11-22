@@ -3,14 +3,9 @@ from copy import copy
 from typing import Dict, List
 
 from bmslib.bms import BmsSample
-from bmslib.bt import BtBms, normalize_ble_address
+from bmslib.ble.bt import BtBms, normalize_ble_address
 from bmslib.util import get_logger
-from bmslib.wire.aggregate import (  # noqa: F401
-    is_finite,
-    finite_or_fallback,
-    sum_parallel,
-    sum_series,
-)
+from bmslib.wire.aggregate import sum_parallel, sum_series  # noqa: F401  (test/group.py imports sum_parallel from here)
 
 
 class BmsGroup:
@@ -38,7 +33,7 @@ class BmsGroup:
             missing = set(self.bms_names) - set(self.samples.keys())
             raise GroupNotReady("group %s missing %s" % (self.name, missing))
         fn = sum_series if self.kind == 'series' else sum_parallel
-        return fn(self.samples.values())
+        return fn(self.samples[name] for name in self.bms_names)
 
     def fetch_voltages(self):
         try:
@@ -54,8 +49,8 @@ def resolve_member_ref(bms_by_name: dict, ref: str):
     address, so it never goes through normalize_ble_address() -- while a real BMS
     is indexed under its *canonical* address. A group referring to its members by
     lower-case MAC (which was the only spelling that worked before #399) would
-    otherwise miss and abort the whole add-on. Refs are also stripped, since
-    `get_member_refs()` splits on ',' without trimming.
+    otherwise miss and abort the whole add-on. The ref is stripped here too, so a
+    caller handing over raw config text still resolves.
 
     Names are matched first and exactly, so a device whose alias happens to be
     MAC-shaped still wins over normalization.
@@ -124,7 +119,8 @@ class VirtualGroupBms:
         self.members.append(bms)
 
     def get_member_refs(self):
-        return set(filter(bool, self.address.split(',')))
+        # Cell and temperature indices follow the configured pack order.
+        return list(dict.fromkeys(ref.strip() for ref in self.address.split(',') if ref.strip()))
 
     def get_member_names(self):
         return self.group.bms_names
@@ -144,9 +140,6 @@ class VirtualGroupBms:
         await self.connect()
 
     async def __aexit__(self, *args):
-        pass
-
-    def __await__(self):
         pass
 
     async def set_switch(self, switch: str, state: bool):

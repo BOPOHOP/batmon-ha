@@ -1,7 +1,10 @@
 import asyncio
+import atexit
+import json
 import math
 import os
 import random
+import signal
 import sys
 import threading
 import time
@@ -13,7 +16,7 @@ from paho.mqtt.enums import CallbackAPIVersion
 
 
 def _early_select_ble_stack():
-    """Install the ESPHome-Proxy bleak shim before bmslib.bt imports bleak.
+    """Install the ESPHome-Proxy bleak shim before bmslib.ble.bt imports bleak.
 
     Returns the list of configured proxies (possibly empty) if the shim was
     installed; None otherwise. Reads options.json directly to avoid pulling
@@ -33,7 +36,7 @@ def _early_select_ble_stack():
     print(f"opt.ble_stack: {opt}\n")
     if not opt or opt.get('ble_stack') != 'esphome':
         return None
-    from bmslib.esphome_proxy import install_bleak_shim
+    from bmslib.ble.esphome_proxy import install_bleak_shim
     if not install_bleak_shim():
         return None
     return opt.get('bluetooth_proxies') or []
@@ -41,14 +44,13 @@ def _early_select_ble_stack():
 
 _esphome_proxies = _early_select_ble_stack()
 
-import bmslib.bt
+import bmslib.ble.bt
 import bmslib.mqtt_util
 from bmslib.bms import MIN_VALUE_EXPIRY
 from bmslib.group import BmsGroup, VirtualGroupBms, resolve_member_ref
 from bmslib.models import construct_bms, is_serial_device
 from bmslib.mqtt_util import mqtt_last_publish_time, mqtt_message_handler, mqtt_process_action_queue
 from bmslib.sampling import BmsSampler, fetch_loop as _fetch_loop
-from bmslib.scan import stop_all_scanners
 from bmslib.store import ConfigError, load_user_config
 from bmslib.util import get_logger, exit_process
 
@@ -93,9 +95,21 @@ def store_states(samplers: list[BmsSampler], final=False):
             except Exception as e:
                 logger.error('%s: error storing cell resistance state: %s', s.bms.name, e)
             try:
+                s.store_pack_temp_state(final=final)
+            except Exception as e:
+                logger.error('%s: error storing pack temperature state: %s', s.bms.name, e)
+            try:
                 s.store_qmax_state(final=final)
             except Exception as e:
                 logger.error('%s: error storing Qmax/SoH state: %s', s.bms.name, e)
+            try:
+                s.store_soc_count_state(final=final)
+            except Exception as e:
+                logger.error('%s: error storing the SoC count: %s', s.bms.name, e)
+            try:
+                s.store_cellcap_state(final=final)
+            except Exception as e:
+                logger.error('%s: error storing cell capacity state: %s', s.bms.name, e)
 
 
 def _runtime_kind():
@@ -120,7 +134,7 @@ def bg_checks(sampler_list, timeout, t_start):
                 logger.error("MQTT never published a message after %.0fs, exit", timeout)
             shutdown = True
             # background_thread kills the process 10 s from now; the main loop may not reach
-            # its own final store in time (it sleeps through backoff + period first, #391).
+            # its own final store in time (an in-flight read or a hung disconnect, #391).
             # Store here: both background_loop and background_thread call this.
             try:
                 store_states(sampler_list, final=True)
@@ -174,29 +188,28 @@ async def main():
 
     pair_only = len(sys.argv) > 1 and sys.argv[1] == "pair-only"
     if pair_only:
-        logger.info('Started in pair-only mode (bleak %s)', bmslib.bt.bleak_version())
+        logger.info('Started in pair-only mode (bleak %s)', bmslib.ble.bt.bleak_version())
         psks = set(
             dev.get('pin') for dev in user_config.get('devices', []) if dev.get('pin') and dev['address'][0] != '#')
         if not psks:
             logger.info('No PSK, nothing to pair')
             sys.exit(0)
 
-    bms_list: list[bmslib.bt.BtBms] = []
-    extra_tasks = []  # currently unused, add custom coroutines here. must return True on success and can raise
+    bms_list: list[bmslib.ble.bt.BtBms] = []
 
     if _esphome_proxies is not None:
         # ble_stack=esphome: bring up habluetooth + connect each configured
         # proxy. Must run before any BMS connect, since the wrappers refuse
         # connections until at least one scanner is registered.
-        from bmslib.esphome_proxy import start_proxies
+        from bmslib.ble.esphome_proxy import start_proxies
         await start_proxies(_esphome_proxies)
 
     if user_config.get('bt_power_cycle'):
         try:
             logger.info('Power cycle bluetooth hardware')
-            bmslib.bt.bt_power(False)
+            bmslib.ble.bt.bt_power(False)
             await asyncio.sleep(1)
-            bmslib.bt.bt_power(True)
+            bmslib.ble.bt.bt_power(True)
             await asyncio.sleep(2)
         except Exception as e:
             logger.warning("Error power cycling BT: %s", e)
@@ -204,11 +217,11 @@ async def main():
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "skip-discovery":
             raise Exception("skip-discovery")
-        if bmslib.bt.scanner_is_proxy():
+        if bmslib.ble.bt.scanner_is_proxy():
             # every BleakScanner is the same proxy scanner here, so one scan per
             # adapter would print the identical device list N times and read as
             # proof that the BMS are on separate proxies (#391)
-            from bmslib.esphome_proxy import proxy_sources
+            from bmslib.ble.esphome_proxy import proxy_sources
             logger.info('Scanning via esphome-proxy (proxies=%s)', proxy_sources())
             pinned = sorted({str(dev.get('adapter')) for dev in user_config.get('devices', [])
                              if dev.get('adapter') and not is_serial_device(dev)})
@@ -218,14 +231,14 @@ async def main():
                                ', '.join(pinned))
             bl_ctrls = {None}
         else:
-            for a in bmslib.bt.bt_adapters_info():
+            for a in bmslib.ble.bt.bt_adapters_info():
                 logger.info('Adapter %s  %s  %s', a['name'], a['mac'], a['bus'])
-            bl_ctrls = set(bmslib.bt.bt_controllers_hci() or [None])
+            bl_ctrls = set(bmslib.ble.bt.bt_controllers_hci() or [None])
             # normalize so a device referenced by controller MAC dedupes against its hciN
-            bl_ctrls |= {bmslib.bt.normalize_adapter(dev.get('adapter'))
+            bl_ctrls |= {bmslib.ble.bt.normalize_adapter(dev.get('adapter'))
                          for dev in user_config.get('devices', [])
                          if dev.get('adapter') and not is_serial_device(dev)}
-        g = asyncio.gather(*[bmslib.bt.bt_discovery(logger, timeout=5, adapter=a) for a in bl_ctrls])
+        g = asyncio.gather(*[bmslib.ble.bt.bt_discovery(logger, timeout=5, adapter=a) for a in bl_ctrls])
         ble_devices = (await asyncio.wait_for(g, 30))[0]
     except Exception as e:
         ble_devices = []
@@ -249,8 +262,8 @@ async def main():
     except PackageNotFoundError:
         aiobmsble_ver = '<not-found>'
     logger.info('Batmon ver %s, aiobmsble ver %s, Bleak ver %s, BtBackend ver %s', ver, aiobmsble_ver,
-                bmslib.bt.bleak_version(),
-                bmslib.bt.bt_stack_version())
+                bmslib.ble.bt.bleak_version(),
+                bmslib.ble.bt.bt_stack_version())
 
     if pair_only:
         # Bond by address, before any model is constructed. Pairing is a
@@ -259,7 +272,7 @@ async def main():
         # (the only one whose bleak has a PIN agent) deliberately has no
         # aiobmsble, so every `_ble` type -- `felicity` among them -- is an
         # "Unknown device type" here and would never be reached (#415).
-        from bmslib.pairing import FAILED, bond_with_pin
+        from bmslib.ble.pairing import FAILED, bond_with_pin
         for dev in user_config.get('devices', []):
             pin = dev.get('pin')
             addr = str(dev.get('address') or '')
@@ -271,8 +284,8 @@ async def main():
             # there in the discovery list.
             addr = next((d.address for d in ble_devices
                          if (d.name or '').strip() == addr.strip()), addr)
-            res = await bond_with_pin(bmslib.bt.normalize_ble_address(addr), pin,
-                                      adapter=bmslib.bt.normalize_adapter(dev.get('adapter')),
+            res = await bond_with_pin(bmslib.ble.bt.normalize_ble_address(addr), pin,
+                                      adapter=bmslib.ble.bt.normalize_adapter(dev.get('adapter')),
                                       name=dev.get('alias') or addr)
             if res == FAILED:
                 # keep going: one pack that refuses to bond must not stop the
@@ -304,11 +317,11 @@ async def main():
     unresolved_auto: Dict[str, str] = {}  # ref -> label of `type: auto` devices left out
     if any(str(d.get('type') or '').strip().lower() == 'auto' for d in devices):
         # before construction: each `type: auto` becomes the type its device
-        # answered, or is skipped (doc in bmslib/auto_detect.py). The pair-only
+        # answered, or is skipped (doc in bmslib/ble/auto_detect.py). The pair-only
         # pre-step doesn't probe, it only needs to know which devices are left out.
-        from bmslib.auto_detect import resolve_auto_devices
+        from bmslib.ble.auto_detect import resolve_auto_devices
         devices, unresolved_auto = await resolve_auto_devices(
-            devices, bmslib.bt.discovered_adverts, ble_devices, detect_now=not pair_only)
+            devices, bmslib.ble.bt.discovered_adverts, ble_devices, detect_now=not pair_only)
 
     for dev in devices:
 
@@ -325,7 +338,7 @@ async def main():
         names.add(name)
         dev_args[name] = dev
 
-    bms_by_name: dict[str, bmslib.bt.BtBms] = {bms.address: bms for bms in bms_list if not bms.is_virtual}
+    bms_by_name: dict[str, bmslib.ble.bt.BtBms] = {bms.address: bms for bms in bms_list if not bms.is_virtual}
     bms_by_name.update({bms.name: bms for bms in bms_list})
     groups_by_bms: dict[str, BmsGroup] = {}
     disabled_groups = []
@@ -378,8 +391,10 @@ async def main():
     # pack_temp_estimator (off by default): the ambient topics are registered
     # before the broker connection, so on_connect subscribes them -- on the first
     # connect and again after every reconnect.
-    from bmslib.pack_temp_publisher import ambient_cache_from_config
+    from bmslib.estimators.pack_temp_publisher import ambient_cache_from_config
     ambient_cache = ambient_cache_from_config(user_config, bmslib.mqtt_util.register_state_topic, log=logger)
+
+    bmslib.mqtt_util.set_json_topics(user_config.get('mqtt_json_topics', False))
 
     if user_config.get('mqtt_broker'):
         port_idx = user_config.mqtt_broker.rfind(':')
@@ -387,13 +402,12 @@ async def main():
             user_config.mqtt_port = user_config.get('mqtt_port', int(user_config.mqtt_broker[(port_idx + 1):]))
             user_config.mqtt_broker = user_config.mqtt_broker[:port_idx]
         mqtt_port = int(user_config.get('mqtt_port', None) or 1883)
-        logger.info('connecting mqtt %s@%s:%s', user_config.mqtt_user, user_config.mqtt_broker, mqtt_port)
-        # paho_monkey_patch()
+        logger.info('connecting mqtt %s@%s:%s', user_config.get('mqtt_user'), user_config.mqtt_broker, mqtt_port)
         mqtt_client = paho.mqtt.client.Client(CallbackAPIVersion.VERSION2)
         mqtt_configured = True
         mqtt_client.enable_logger(logger)
         if user_config.get('mqtt_user', None):
-            mqtt_client.username_pw_set(user_config.mqtt_user, user_config.mqtt_password)
+            mqtt_client.username_pw_set(user_config.mqtt_user, user_config.get('mqtt_password'))
 
         mqtt_client.on_message = mqtt_message_handler
 
@@ -437,16 +451,13 @@ async def main():
                 logger.warning("mqtt not connected after 5 s, publishes will fail until the broker accepts")
         except Exception as ex:
             logger.error('mqtt connection error %s', ex)
-
-        if not user_config.mqtt_broker:
-            bmslib.mqtt_util.disable_warnings()
     else:
         mqtt_client = None
 
     from bmslib.store import load_meter_states
     try:
         meter_states = load_meter_states()
-        logger.debug('meter states: %s', bmslib.mqtt_util.json_dumps_with_round_n(meter_states))
+        logger.debug('meter states: %s', json.dumps(meter_states))
     except FileNotFoundError:
         logger.info("Initialize meter states file")
         meter_states = {}
@@ -498,7 +509,8 @@ async def main():
         except Exception as e:
             logger.warning('GUI state disabled: %s', e)
 
-    from bmslib.store import load_impedance_state, load_qmax_state, root_dir as store_root_dir
+    from bmslib.store import load_cellcap_state, load_impedance_state, load_pack_temp_state, load_qmax_state, \
+        load_soc_count_state, root_dir as store_root_dir
     from bmslib.jk_settings_service import build_settings_service
 
     def design_capacity(name):
@@ -533,10 +545,14 @@ async def main():
         impedance_estimator=bool(user_config.get('impedance_estimator', False)),
         impedance_state=user_config.get('impedance_estimator') and load_impedance_state(bms.name),
         ambient_cache=ambient_cache,
+        pack_temp_state=ambient_cache is not None and load_pack_temp_state(bms.name),
         soh_estimator=bool(user_config.get('soh_estimator', False)),
         soh_state=user_config.get('soh_estimator') and load_qmax_state(bms.name),
+        soc_count_state=user_config.get('soh_estimator') and load_soc_count_state(bms.name),
         design_capacity=design_capacity(bms.name),
         settings_service=build_settings_service(bms, user_config, dev_args[bms.name], store_root_dir or '.'),
+        cell_capacity_estimator=bool(user_config.get('cell_capacity_estimator', False)),
+        cell_capacity_state=user_config.get('cell_capacity_estimator') and load_cellcap_state(bms.name),
     ) for bms in bms_list]
 
     # move groups to the end
@@ -584,9 +600,9 @@ async def main():
 
     parallel_fetch = user_config.get('concurrent_sampling', False)
 
-    logger.info('Fetching %d BMS + %d virtual + %d others %s, period=%.2fs, keep_alive=%s',
+    logger.info('Fetching %d BMS + %d virtual %s, period=%.2fs, keep_alive=%s',
                 sum(not bms.is_virtual for bms in bms_list),
-                sum(bms.is_virtual for bms in bms_list), len(extra_tasks),
+                sum(bms.is_virtual for bms in bms_list),
                 'concurrently' if parallel_fetch else 'serially', sample_period, user_config.get('keep_alive', False))
 
     watchdog_en = user_config.get('watchdog', False)
@@ -601,7 +617,7 @@ async def main():
     # add another daemon thread, asyncio can dead-lock with bleak TODO bug?
     threading.Thread(target=lambda: background_thread(wd_timeout, sampler_list), daemon=True).start()
 
-    tasks = sampler_list + extra_tasks
+    tasks = list(sampler_list)
 
     # before we start the loops connect to each bms in random order
     tasks_shuffle = list(tasks)
@@ -634,21 +650,16 @@ async def main():
 
     else:
         async def fn():
-            if parallel_fetch:
-                # concurrent synchronised fetch
-                # this branch is currently not reachable!
-                await asyncio.gather(*[t() for t in tasks], return_exceptions=False)
-            else:
-                random.shuffle(tasks)
-                exceptions = []
-                for t in tasks:
-                    try:
-                        await t()
-                    except Exception as ex:
-                        exceptions.append(ex)
-                if exceptions:
-                    logger.error('%d exceptions occurred fetching BMSs', len(exceptions))
-                    raise exceptions[0]
+            random.shuffle(tasks)
+            exceptions = []
+            for t in tasks:
+                try:
+                    await t()
+                except Exception as ex:
+                    exceptions.append(ex)
+            if exceptions:
+                logger.error('%d exceptions occurred fetching BMSs', len(exceptions))
+                raise exceptions[0]
 
         await fetch_loop(fn, period=sample_period, max_errors=max_errors)
         for t in tasks:
@@ -685,36 +696,32 @@ async def main():
         except:
             pass
 
-    await stop_all_scanners()
-
     if _esphome_proxies is not None:
-        from bmslib.esphome_proxy import stop_proxies
+        from bmslib.ble.esphome_proxy import stop_proxies
         await stop_proxies()
+
+    if _t_stop_requested is not None:
+        logger.info('stopped %.1f s after the stop signal', time.monotonic() - _t_stop_requested)
+
+
+_t_stop_requested = None  # time.monotonic() of the first SIGTERM/SIGINT
 
 
 def on_exit(*args, **kwargs):
-    global shutdown
+    global shutdown, _t_stop_requested
     logger.debug('exit signal handler... %s, %s, shutdown was %s', args, kwargs, shutdown)
+    if args and _t_stop_requested is None:  # a signal, not atexit
+        _t_stop_requested = time.monotonic()
+        logger.info('stop signal %s received, shutting down', args[0])
     shutdown += 1
-    bmslib.bt.BtBms.shutdown = True
+    bmslib.ble.bt.BtBms.shutdown = True
     if shutdown == 5:
         sys.exit(1)
 
 
-try:
-    import atexit
-
-    atexit.register(on_exit)
-except ImportError:
-    pass
-
-try:
-    import signal
-
-    signal.signal(signal.SIGTERM, on_exit)
-    signal.signal(signal.SIGINT, on_exit)
-except ImportError:
-    pass
+atexit.register(on_exit)
+signal.signal(signal.SIGTERM, on_exit)
+signal.signal(signal.SIGINT, on_exit)
 
 asyncio.run(main())
 

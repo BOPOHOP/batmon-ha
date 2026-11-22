@@ -3,7 +3,7 @@ from functools import partial
 
 import bleak
 
-import bmslib.bt
+import bmslib.ble.bt
 from bmslib.util import get_logger
 
 logger = get_logger()
@@ -20,19 +20,6 @@ def get_bms_model_class(name: str):
     # still reachable as `sok_legacy` for early firmware it works on.
     name = {'sok': 'abc'}.get(name, name)
 
-    if False:
-        import bmslib.models.ant
-        import bmslib.models.daly
-        import bmslib.models.daly2
-        import bmslib.models.dummy
-        import bmslib.models.jbd
-        import bmslib.models.jikong
-        import bmslib.models.sok
-        import bmslib.models.supervolt
-        import bmslib.models.victron
-        import bmslib.models.litime
-        import bmslib.models.bm6
-
     bms_registry = dict(
         daly='models.daly.DalyBt',
         daly2='models.daly2.Daly2Bt',
@@ -40,6 +27,7 @@ def get_bms_model_class(name: str):
         jk='models.jikong.JKBt',  # auto detect
         jk_24s='models.jikong.JKBt_24s',  # https://github.com/syssi/esphome-jk-bms/blob/main/esp32-ble-example.yaml#L6
         jk_32s='models.jikong.JKBt_32s',
+        jk04='models.jk04.JK04Bt',  # old JK active balancers (JK-B2A16S, JK-B5A24S), JK04 protocol
         jk_uart='models.jikong_uart.JKUart',  # RS485/UART TLV protocol; use with address=serial
         daly_uart='models.daly_uart.DalyUart',  # RS485/USB-UART; same A5/04 frames as BLE
         jbd_uart='models.jbd_uart.JbdUart',  # JBD over TTL UART / RS485; same DD..77 frames as BLE
@@ -51,6 +39,8 @@ def get_bms_model_class(name: str):
         felicity_uart='models.felicity_uart.FelicityUart',  # Felicity Solar 48V packs, Voltronic "LIB" over RS485 (#415)
         pace_uart='models.pace.PaceUart',  # PACE "paceic" RS232/RS485 ASCII protocol (#276)
         ant='models.ant.AntBt',
+        ant_uart='models.ant_uart.AntUart',  # 2021+ ANT over UART; same 7E A1 frames as BLE
+        ant_old_uart='models.ant_uart.AntOldUart',  # pre-2021 ANT, AA 55 AA FF 140-byte frames
         victron='models.victron.SmartShuntBt',
         group_parallel='bmslib.group.VirtualGroupBms',
         group_serial='bmslib.group.SeriesGroupBms',
@@ -58,7 +48,7 @@ def get_bms_model_class(name: str):
         sok_legacy='models.sok.SokBt',  # pre-2023 SOK/ABC firmware; `sok` -> aiobmsble abc_bms (see alias above)
         litime='models.litime.LitimeBt',
         bm6='models.bm6.Bm6Bt',  # BM6/BM2-style AES-encrypted 12 V car battery monitor (#160)
-        bm2='models.bm6.Bm2Bt',  # Quicklynks BM2 / Ancel BM200, other key, pushes frames unsolicited (#41)
+        bm2='models.bm6.Bm2Bt',  # Quicklynks BM2 (Ancel BM200: try bm6 first), other key, pushes frames unsolicited (#41)
         basen='models.basen.BasenBt',  # Basen BLE (0xFA00/01/02), ported from syssi/esphome-basen-bms
         basen_uart='models.basen_uart.BasenUart',  # Basen RS232/RS485 (paceic-unrelated), ported from GHswitt/esphome-basen
         noname_modbus='models.noname_modbus.NoNameModbusBt',  # generic Modbus-RTU-over-NUS
@@ -68,7 +58,7 @@ def get_bms_model_class(name: str):
     )
 
     mod_class = bms_registry.get(name)
-    if bms_registry.get(name):
+    if mod_class:
         if mod_class.startswith('models'):
             mod_class = 'bmslib.' + mod_class
         ss = mod_class.split('.')
@@ -76,9 +66,6 @@ def get_bms_model_class(name: str):
         return getattr(mod, ss[-1])
 
     try:
-        if 0:
-            from aiobmsble.basebms import BaseBMS
-            from typing import Type
         if name.endswith('_ble'):
             # map any `_ble` devices to `aiobmsble`
             # DEPRECATED
@@ -86,13 +73,13 @@ def get_bms_model_class(name: str):
         if name.endswith('_aiobmsble'):  # map all `_aiobmsble` to `aiobmsble`
             name = name[:-len('_aiobmsble')]
         type_ = name + '_bms'
+        # a plugin of the same name overrides the aiobmsble driver (lipower, #407)
         try:
+            mod = importlib.import_module(f'bmslib.ble.bms_ble.plugins.{type_}')
+        except ModuleNotFoundError as e:
+            if e.name != f'bmslib.ble.bms_ble.plugins.{type_}':
+                raise
             mod = importlib.import_module(f'aiobmsble.bms.{type_}')
-        except ImportError as e:
-            try:
-                mod = importlib.import_module(f'bmslib.bms_ble.plugins.{type_}')
-            except ImportError:
-                raise e
 
         from bmslib.models import BLE_BMS_wrap
         return partial(BLE_BMS_wrap.BMS, type=type_, blebms_class=mod.BMS)
@@ -140,7 +127,7 @@ def construct_bms(dev: dict, verbose_log: bool, bt_discovered_devices: list):
             extra_kwargs['type_spec'] = type_spec
 
     if slug.lower() == 'auto':
-        # main() resolves these before construction (bmslib/auto_detect.py); one
+        # main() resolves these before construction (bmslib/ble/auto_detect.py); one
         # still here was not resolved, e.g. in the pair-only pre-step
         logger.info('%s: type auto not resolved in this run', addr)
         return None
@@ -170,7 +157,7 @@ def construct_bms(dev: dict, verbose_log: bool, bt_discovered_devices: list):
     name: str = dev.get('alias') or dev_by_addr(addr).name
 
     try:
-        bms: bmslib.bt.BtBms = bms_class(
+        bms: bmslib.ble.bt.BtBms = bms_class(
             address=addr,
             name=name,
             verbose_log=verbose_log or dev.get('debug'),

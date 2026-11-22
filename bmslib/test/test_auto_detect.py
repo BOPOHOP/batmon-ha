@@ -5,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-import bmslib.auto_detect as ad
-from bmslib.auto_detect import AutoDetectBt, _build_probes, detect, resolve_auto_devices
+import bmslib.ble.auto_detect as ad
+from bmslib.ble.auto_detect import AutoDetectBt, _build_probes, detect, resolve_auto_devices
+from bmslib.models.bm6 import BM2_KEY, BM6_KEY, EMPTY_REALTIME, bm6_encrypt
 from bmslib.test.data import ant_fixtures, daly2_fixtures, jbd_fixtures
 
 
@@ -38,11 +39,16 @@ REPLIES = {
     'jbd': jbd_fixtures.SYSSI_3CELL['raw'] + _jbd(0x04, bytes.fromhex('0cfe0cff0cfe0cff')),
     'jk': _jk(0x03),
     'ant': bytes(ant_fixtures.INLINE_8S['raw']),
+    # tarball.ca's BM6 realtime reply; two pushed BM2 frames (bm6 decode tests)
+    'bm6': bytes.fromhex('5a7a41c3a57ca1fa9247f76557c5d618'),
+    'bm2': bm6_encrypt(bytes.fromhex('f550816400fa00000000000000000000'), BM2_KEY),
 }
 
 
-def _accepts(probe, buf: bytes) -> bool:
-    return all(valid(buf) for _frame, valid in probe.steps)
+def _accepts(probe, *notifications: bytes) -> bool:
+    """BM probes validate per notification, the others the concatenated stream."""
+    data = list(notifications) if probe.framed else b''.join(notifications)
+    return all(valid(data) for _frame, valid in probe.steps)
 
 
 def test_each_reply_confirms_exactly_its_own_type():
@@ -54,16 +60,15 @@ def test_each_reply_confirms_exactly_its_own_type():
 def test_split_and_prefixed_replies_still_validate():
     for typ, reply in REPLIES.items():
         probe = next(p for p in _build_probes() if p.type == typ)
-        buf = b'\x00junk' + reply
-        assert _accepts(probe, buf), typ
-        assert not _accepts(probe, buf[:-1]), typ  # truncated: not yet
+        assert _accepts(probe, b'\x00junk', reply), typ
+        assert not _accepts(probe, b'\x00junk', reply[:-1]), typ  # truncated: not yet
 
 
 def test_requests_are_never_accepted_as_replies():
     # an echo of what we sent must not confirm anything (Daly's own callback accepts its 0x90 echo)
     probes = _build_probes()
-    sent = b''.join(frame for p in probes for frame, _ in p.steps)
-    assert not [p.type for p in probes if _accepts(p, sent)]
+    sent = [frame for p in probes for frame, _ in p.steps if frame]
+    assert not [p.type for p in probes if _accepts(p, *sent)]
 
 
 def test_daly2_rejects_foreign_address_and_wrong_length():
@@ -202,6 +207,21 @@ def test_unreachable_device_is_unverified_not_negative():
     assert res.type is None and not res.connected and res.error and not res.tried
 
 
+def test_unreachable_device_is_tried_once(monkeypatch):
+    # open() already falls back to the scanner connect, which retries up to 8 times;
+    # an outer retry multiplied that to ~27 connects per device
+    opens = []
+
+    async def failing_open(self):
+        opens.append(1)
+        raise TimeoutError('no device')
+
+    monkeypatch.setattr(AutoDetectBt, 'open', failing_open)
+    dev = _FakeDevice(GATT_416, _daly_a5, connect_ok=False)
+    res = asyncio.run(detect('aa', 'x', bms_factory=_factory(dev)))
+    assert opens == [1] and not res.connected and 'no device' in res.error
+
+
 def test_resolve_rewrites_type_and_skips_failures(monkeypatch):
     async def fake_detect(addr, res=None, **kw):
         if addr == 'AA:00:00:00:00:01':
@@ -261,7 +281,7 @@ def test_timeout_keeps_what_was_learned(monkeypatch, caplog):
         await asyncio.Event().wait()  # hangs (asyncio.sleep is shortened by _fast)
 
     monkeypatch.setattr(ad, 'detect', slow_detect)
-    monkeypatch.setattr(ad, 'DETECT_TIMEOUT', 0.05)
+    monkeypatch.setattr(ad, 'detect_budget', lambda: 0.05)
     caplog.set_level('INFO')
     out, unresolved = asyncio.run(resolve_auto_devices([dict(address='AA:01', type='auto', alias='a')], {}))
     assert out[0]['address'] == '#AA:01' and 'a' in unresolved
@@ -373,3 +393,285 @@ def test_module_answering_only_host_0x40_is_daly():
     dev = _FakeDevice(GATT_416, lambda f: _daly_a5(f) if f[1] == 0x40 else None)
     res = asyncio.run(detect('aa', 'x', bms_factory=_factory(dev)))
     assert res.type == 'daly' and res.probe == 'daly (A5, host 0x40) on fff1/fff2'
+
+
+# ---------------------------------------------------------------- BM6 / BM2 (#41)
+
+GATT_BM = [SimpleNamespace(characteristics=[_char(0xFFF3, 'write'), _char(0xFFF4, 'notify')])]
+
+
+class _PushingDevice(_FakeDevice):
+    """A BM2: pushes frames on its own once subscribed."""
+
+    def __init__(self, frames):
+        super().__init__(GATT_BM, lambda f: None)
+        self._frames = frames
+
+    async def start_notify(self, char, cb, **kw):
+        await super().start_notify(char, cb)
+
+        async def push():
+            for f in self._frames:
+                await asyncio.sleep(0)
+                if self._cb:
+                    self._cb(None, bytearray(f))
+
+        asyncio.ensure_future(push())
+
+
+def test_bm2_detected_by_listening_only():
+    dev = _PushingDevice([REPLIES['bm2']])
+    res = asyncio.run(detect('aa', 'x', bms_factory=_factory(dev)))
+    assert res.type == 'bm2' and dev.writes == []
+
+
+def test_bm6_detected_ancel_bm200():
+    dev = _FakeDevice(GATT_BM, lambda f: REPLIES['bm6'] if f == bm6_encrypt(
+        bytes.fromhex('d1550700000000000000000000000000'), BM6_KEY) else None)
+    res = asyncio.run(detect('aa', 'x', bms_factory=_factory(dev)))
+    assert res.type == 'bm6'
+    assert res.tried == ['bm2 (listening for pushed frames)', 'bm6']
+    assert {u for u, _ in dev.writes} == {_uuid(0xFFF3)}
+
+
+def test_bm6_empty_sentinel_still_confirms_bm6():
+    # the #412 Battery Guard answers the sentinel when subscribed first
+    probe = next(p for p in _build_probes() if p.type == 'bm6')
+    assert _accepts(probe, bm6_encrypt(EMPTY_REALTIME, BM6_KEY))
+
+
+def test_bm2_rejects_overlapping_windows_in_one_notification():
+    # Codex review, #41: one 31-byte notification held two F5 windows (offsets 0, 13)
+    probe = next(p for p in _build_probes() if p.type == 'bm2')
+    assert not _accepts(probe, bytes.fromhex('454e136cdaea20ce006191b04654aeeaeeb281274e29aa9df16bf2ca210494'))
+    # an F5 frame that does not end in the zero padding every capture shows
+    assert not _accepts(probe, bm6_encrypt(bytes.fromhex('f550816400fa00000000000000000001'), BM2_KEY))
+    assert not _accepts(probe, bm6_encrypt(bytes.fromhex('f5508165' + '00' * 12), BM2_KEY))  # SOC 101
+
+
+def test_bm6_rejects_wrong_sign_byte():
+    probe = next(p for p in _build_probes() if p.type == 'bm6')
+    assert not _accepts(probe, bm6_encrypt(bytes.fromhex('d1550702170100' + '00' * 9), BM6_KEY))
+
+
+def test_bm_reply_after_junk_notifications_still_counts():
+    # finding 2 of the review: a frozen byte prefix hid a late valid reply
+    for typ, key in (('bm2', BM2_KEY), ('bm6', BM6_KEY)):
+        probe = next(p for p in _build_probes() if p.type == typ)
+        assert _accepts(probe, *([bytes(16)] * 20 + [bytes(300)]), REPLIES[typ]), typ
+
+
+def test_bm2_frame_pushed_while_subscribing_counts():
+    class Eager(_FakeDevice):
+        async def start_notify(self, char, cb, **kw):
+            await super().start_notify(char, cb)
+            cb(None, bytearray(REPLIES['bm2']))  # before start_notify returns
+
+    dev = Eager(GATT_BM, lambda f: None)
+    res = asyncio.run(detect('aa', 'x', bms_factory=_factory(dev)))
+    assert res.type == 'bm2' and dev.writes == []
+
+
+def test_bm_validators_are_bounded_on_a_flood(monkeypatch):
+    # deterministic: distinct 16-byte notifications, so the cache can't hide the work
+    calls = []
+    real = ad._bm_decrypt.__wrapped__
+    monkeypatch.setattr(ad, '_bm_decrypt', lambda k, b: calls.append(1) or real(k, b))
+    flood = [i.to_bytes(16, 'big') for i in range(5000)]
+    ad._bm6_reply(flood), ad._bm2_pushed(flood)
+    assert len(calls) <= 2 * ad.BM_MAX_FRAMES
+
+
+def test_receiver_keeps_a_bounded_number_of_notifications():
+    bms = AutoDetectBt('test_jbd', name='x')
+    for i in range(1000):
+        bms._on_notify(None, bytearray(16))
+    assert len(bms._rx_frames) == ad.BM_MAX_FRAMES
+
+
+def test_stream_buffer_is_bounded_and_keeps_the_newest_bytes():
+    bms = AutoDetectBt('test_jbd', name='x')
+    for _ in range(1000):
+        bms._on_notify(None, bytearray(b'\x55' * 244))  # JK-header-like junk
+    assert len(bms._rx_buf) == ad.RX_BUF_MAX
+    for i in range(0, len(REPLIES['jk']), 20):
+        bms._on_notify(None, bytearray(REPLIES['jk'][i:i + 20]))
+    probe = next(p for p in _build_probes() if p.type == 'jk')
+    assert len(bms._rx_buf) == ad.RX_BUF_MAX
+    assert all(valid(bytes(bms._rx_buf)) for _f, valid in probe.steps)
+
+
+# ---------------------------------------------------------------- time limit
+
+def _tiny_limits(monkeypatch):
+    for name, v in (('CONNECT_TIMEOUT', 0.05), ('SCAN_CONNECT_TIMEOUT', 0.05), ('DISCOVERY_TIMEOUT', 0.05),
+                    ('GATT_OP_TIMEOUT', 0.05), ('REPLY_TIMEOUT', 0.05), ('TEARDOWN_TIMEOUT', 0.05)):
+        monkeypatch.setattr(ad, name, v)
+    from bmslib.ble import bt
+    monkeypatch.setattr(bt, 'SCANNER_STOP_TIMEOUT', 0.05)
+
+
+# every probe layout, so every probe in the table is eligible
+GATT_ALL = [SimpleNamespace(characteristics=[
+    _char(u, 'notify', 'write') for u in (0xFFF1, 0xFFF2, 0xFFF3, 0xFFF4, 0xFF01, 0xFF02, 0xFFE1)])]
+
+
+def _elapsed(coro_factory):
+    async def run():
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        res = await asyncio.wait_for(coro_factory(), 30)  # backstop for the test itself
+        return res, loop.time() - t0
+    return asyncio.run(run())
+
+
+def test_every_gatt_call_hanging_still_ends_within_the_budget(monkeypatch):
+    _tiny_limits(monkeypatch)
+
+    class Hung(_FakeDevice):
+        async def start_notify(self, char, cb, **kw):
+            await asyncio.Event().wait()
+
+        async def write_gatt_char(self, char, data, response=None):
+            await asyncio.Event().wait()
+
+        async def stop_notify(self, char):
+            await asyncio.Event().wait()
+
+    dev = Hung(GATT_ALL, lambda f: None)
+    res, t = _elapsed(lambda: detect('aa', 'x', bms_factory=_factory(dev)))
+    # a stalled GATT call ends detection and drops the link (Codex review #41: a
+    # cancelled ESPHome start_notify leaves its callback behind)
+    assert res.type is None and res.connected and 'start_notify timed out' in res.error
+    assert len(res.tried) == 1 and not dev.is_connected
+    assert t < ad.detect_budget()
+
+
+def test_hanging_write_alone_is_bounded(monkeypatch):
+    _tiny_limits(monkeypatch)
+
+    class HungWrite(_FakeDevice):
+        async def write_gatt_char(self, char, data, response=None):
+            await asyncio.Event().wait()
+
+    dev = HungWrite(GATT_ALL, lambda f: None)
+    res, t = _elapsed(lambda: detect('aa', 'x', bms_factory=_factory(dev)))
+    assert 'write timed out' in res.error and t < ad.detect_budget()
+
+
+def test_hanging_service_discovery_is_bounded(monkeypatch):
+    _tiny_limits(monkeypatch)
+
+    class NoServices(_FakeDevice):
+        async def get_services(self):
+            await asyncio.Event().wait()
+
+    dev = NoServices([], lambda f: None)
+    res, t = _elapsed(lambda: detect('aa', 'x', bms_factory=_factory(dev)))
+    assert not res.connected and t < ad.detect_budget()
+
+
+def test_hanging_connect_ends_within_the_budget(monkeypatch):
+    _tiny_limits(monkeypatch)
+
+    class NeverConnects(_FakeDevice):
+        async def connect(self, timeout=20):
+            await asyncio.Event().wait()
+
+    dev = NeverConnects(GATT_ALL, lambda f: None)
+    res, t = _elapsed(lambda: detect('aa', 'x', bms_factory=_factory(dev)))
+    assert not res.connected and 'cannot connect' in res.error
+    assert t < ad.detect_budget()
+
+
+def test_budget_covers_the_worst_case_with_real_limits(monkeypatch):
+    # every probe to its bound plus the connect; not just "some" probes (Codex, #41)
+    monkeypatch.setattr(ad, 'REPLY_TIMEOUT', 8.0)  # undo the _fast fixture
+    probes = _build_probes()
+    assert ad.detect_budget() >= (ad.CONNECT_TIMEOUT + ad.SCAN_CONNECT_TIMEOUT
+                                  + sum(ad.REPLY_TIMEOUT * p.wait_factor * len(p.steps) for p in probes)
+                                  + sum(ad.TEARDOWN_TIMEOUT for _ in probes))
+
+
+
+def test_bm_frames_after_64_junk_notifications_still_count():
+    # Codex review #41 r2: the first 64 notifications were kept forever
+    for n in (63, 64, 65, 200):
+        bms = AutoDetectBt('test_jbd', name='x')
+        for i in range(n):
+            bms._on_notify(None, bytearray(i.to_bytes(16, 'big')))
+            bms._on_notify(None, bytearray(20))  # wrong length: must not take a slot
+        bms._on_notify(None, bytearray(REPLIES['bm6']))
+        assert ad._bm6_reply(bms._rx_frames), n
+
+
+def test_bm2_listens_two_reply_timeouts(monkeypatch):
+    monkeypatch.setattr(ad, 'REPLY_TIMEOUT', 0.2)
+
+    class Slow(_FakeDevice):
+        async def start_notify(self, char, cb, **kw):
+            await super().start_notify(char, cb)
+            asyncio.get_running_loop().call_later(0.3, cb, None, bytearray(REPLIES['bm2']))
+
+    dev = Slow(GATT_BM, lambda f: None)
+    res = asyncio.run(detect('aa', 'x', bms_factory=_factory(dev)))
+    assert res.type == 'bm2' and dev.writes == []
+
+
+def test_budget_contains_every_term(monkeypatch):
+    # each limit must enter detect_budget() at least as often as detect() can spend it
+    monkeypatch.setattr(ad, 'REPLY_TIMEOUT', 8.0)  # undo the _fast fixture
+    from bmslib.ble import bt
+    probes = _build_probes()
+    steps = sum(len(p.steps) for p in probes)
+    least = {
+        (ad, 'CONNECT_TIMEOUT'): 1,
+        (ad, 'SCAN_CONNECT_TIMEOUT'): 1,
+        (ad, 'DISCOVERY_TIMEOUT'): 1,
+        (bt, 'SCANNER_STOP_TIMEOUT'): 1,
+        (ad, 'GATT_OP_TIMEOUT'): len(probes) + steps,
+        (ad, 'REPLY_TIMEOUT'): sum(p.wait_factor * len(p.steps) for p in probes),
+        (ad, 'TEARDOWN_TIMEOUT'): 2 + len(probes) + 2,
+    }
+    base = ad.detect_budget()
+    for (mod, name), times in least.items():
+        with monkeypatch.context() as m:
+            m.setattr(mod, name, getattr(mod, name) + 100)
+            assert ad.detect_budget() - base >= times * 100 - 1e-6, name
+
+
+def test_scanner_is_stopped_when_cancelled(monkeypatch):
+    from bmslib.ble import bt
+
+    class FakeScanner:
+        instances = []
+
+        def __init__(self, *a, **kw):
+            self.started = self.stopped = False
+            self.discovered_devices = [SimpleNamespace(address='test_jbd')]
+            FakeScanner.instances.append(self)
+
+        async def start(self):
+            self.started = True
+            if hang_in_start:
+                await asyncio.Event().wait()
+
+        async def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(bt, 'BleakScanner', FakeScanner)
+    class HungConnect(_FakeDevice):
+        async def connect(self, timeout=20):
+            await asyncio.Event().wait()
+
+    for hang_in_start in (True, False):  # cancelled while starting / while connecting
+        FakeScanner.instances.clear()
+        bms = AutoDetectBt('test_jbd', name='x')
+        bms.client = HungConnect(GATT_416, lambda f: None)
+
+        async def run():
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(bt.BtBms._connect_with_scanner(bms), 0.1)
+
+        asyncio.run(run())
+        assert FakeScanner.instances and FakeScanner.instances[0].stopped, hang_in_start

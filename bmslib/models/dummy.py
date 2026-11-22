@@ -10,7 +10,7 @@ from threading import Thread
 from typing import Callable, Union
 
 from bmslib.bms import BmsSample
-from bmslib.bt import BtBms
+from bmslib.ble.bt import BtBms
 from bmslib.util import get_logger, dotdict
 
 
@@ -109,9 +109,6 @@ class BleakDummyClient:
 
     async def __aexit__(self, *args):
         await self.disconnect()
-
-    def __await__(self):
-        return self.__aexit__().__await__()
 
 
 class JKDummy:

@@ -1,6 +1,85 @@
 ## [unreleased]
 
+* The discharge limit (0 %) also fires under load: the lowest cell at 2.75 V or less for 30 s at up to 0.2C.
+* ANT (BLE): `tools/ant_settings.py` reads and writes settings registers (capacity, undervoltage protection, shutdown voltage).
+* `soh_estimator`: a charge also ends full with only the highest cell at 3.45 V or more, so Qmax and SoH include a pack's imbalance.
+* `SoC (batmon)` counts against the usable capacity measured between a charge limit and a discharge limit until there is a Qmax estimate.
+* Usable capacity: a span runs between the furthest points past each limit, so a pack that goes deeper after its 0 % still counts in full.
+* `soh_estimator`: a rest near empty (every cell below the plateau) anchors after 60 minutes instead of 90.
+* ANT (BLE): `tools/ant_settings.py --command` sends a command register, e.g. 0x002C to save written settings.
+* SoC gauge error and `SoC (batmon)`: also 0 % at a rest of 10 min or more with the lowest cell at 2.95 V or less, below the end of the OCV curve.
+* With `soh_estimator`: a `SoC (batmon)` sensor, set at each SoC gauge check point and counted between them against the Qmax estimate, or `capacity:` until there is one.
+* SoC gauge error: also checked, as 100 %, when a charge ends with the highest cell held at 3.45 V or more for 3 min, so packs not balanced at the top get it too.
+* `pack_temp_estimator` keeps its estimate across a restart, so `impedance_estimator` on packs with only a MOSFET probe no longer waits another 10 h after each restart.
+
+## [2.35]
+
+* Fix: the web GUI showed nothing for a `cell_capacity_estimator` that was already disabled when the add-on started, instead of the reason it is off.
+* JK: when a BMS stops sending status on a live link (a JK-B2A20S20P sw 19.31 does this about 5 h into every connection, #391), batmon re-sends the status query once before its no-data watchdog reconnects.
+
+## [2.34]
+
+* Fix: the experimental `cell_capacity_estimator` disconnected any BMS it was enabled for: it crashed on the first sample after a restart, and its own failure path raised instead of disabling the estimator.
+* `cell_capacity_estimator`: each cell's capacity is now also shown as SoH, a percentage of the device's `capacity:` option.
+* The web GUI shows the estimated SoH/Qmax, SoC gauge error, cell resistance and pack temperature when their estimators are on; hover a row for what it rests on.
+
+## [2.33]
+
+* Fix: a serial port could stay open for the rest of the process when a cancelled connect finished during shutdown; the reference is now released without the event loop's executor.
+* Fix: a backwards clock correction could postpone the no-data-flowing reconnect watchdog and the settings re-send after a discovery; both now measure elapsed time.
+* Fix: a backwards clock correction could hold off InfluxDB retries for the length of the step; the retry backoff now measures elapsed time, like the cache and MQTT expiry.
+* Fix: group cell and temperature indices follow configured pack order, rather than changing with process hash order or which pack responds first.
+* Fix: cancelling a slow serial connection releases the port if its background open succeeds later, preventing leaked references from keeping the shared connection open indefinitely.
+* Fix: overlapping shutdown and periodic InfluxDB flushes cannot wait indefinitely for a point already removed by the other flusher.
+* Fix: `verbose_log: true` was undone as soon as a later module imported its logger, and was ignored by `_ble` (aiobmsble) devices.
+* Fix: system clock corrections cannot prolong cached BMS readings or suppress unchanged MQTT refreshes until the clock catches up; both expiry timers use elapsed time.
+* New experimental `cell_capacity_estimator` (off by default): each cell's capacity in Ah with its uncertainty, from the voltage knees at full charge and deep discharge, shown in the web GUI (doc/Cell Capacity.md).
+* Qmax/SoH: a current offset the BMS hides at rest (0.2–0.5 A on JK packs) read charge segments high and discharge segments low; it is measured between full charges (from 5 cycles) and removed.
+
+## [2.32]
+
+* Fix: stopping during a sampling interval or retry backoff waits at most half a second for that sleep, leaving time for connection cleanup and state saving (#391).
+* Fix (`jk`): 32-cell BMSes such as the JK-BD6A32S failed at connect with `num_cells unexpected 32`; the cell count check stopped at 24 (#432).
+* Quieter logs: no habluetooth `bleak-retry-connector` warning or per-attempt connection-path line, `normal connect failed` and `Power jump/noise` only with `verbose_log`, and `device not found` names no adapter with `ble_stack: esphome`.
+
+## [2.31]
+
+* Fix (`lipower`): ECTIVE AccuBox 120S and other BM X boxes connected but never answered, because the bundled aiobmsble lacks their device IDs `0xBA` and `0x38` (#407).
+* A stopping add-on had 3 s before it was killed, possibly before it closed its ESPHome proxy connections, so the next start could be refused (#391); it now gets 20 s.
+* Fix: entities Home Assistant had just created could show `unknown` for up to 10 s, because the states resent after discovery were held back as unchanged.
+* New diagnostic entities for `keep_alive` links: `Link connects`, `Link age`, and the live `Link RSSI` and `Link TX power` with `ble_stack: bluek` or a nimble-ble-proxy 0.2.5+ (other stacks can't read them).
+* Fix: switching off ANT charging over BLE (`ant`) turned back on by itself after a few seconds; batmon now authenticates with the default password before each switch write, on `ant_uart` too.
+* Fix: with the web GUI on (default standalone, `gui: true` under HA), cell voltages were read from the BMS every sample, adding Bluetooth/serial traffic; the GUI now shows the voltages read for MQTT.
+* Fix: `algorithm: soc` with more than two values silently ignored them, broke every sample or crashed at startup; extra values now log a warning.
+* Fix: `algorithm: soc 90% 100%` crashed at startup instead of meaning `soc 90%` as documented.
+* Fix (`supervolt`): a failed reconnect crashed with `AttributeError: 'int' object has no attribute 'upper'`; each reading overwrote the BLE address with the frame's address byte.
+* Fix (`jbd_uart`): reading the BMS settings failed with a TypeError.
+* Fix (`pace_uart`, `basen_uart`): on an RS485 port shared with other packs, their requests could overlap with another pack's; they now take the bus lock like the other wired types.
+* A BMS that is out of range no longer holds up the other devices for up to 10 s, and `type: auto` connects once instead of up to three times.
+* `soh_estimator`, `impedance_estimator`: saved state no longer carries a code fingerprint, so saved Qmax/SoH segments and Cell Resistance windows are discarded once more and relearned; later updates keep them unless the saved data changes meaning.
+
+## [2.30]
+
+* Fix: a `:<n>` suffix on a type without an address (`jk_uart`, `jbd_uart`, `pace_uart`, `basen_uart`) crashed with a TypeError; it is now refused with a clear message.
+* New `mqtt_json_topics` option (off by default): each sample, the cell voltages, temperatures and meters also as one JSON object per device under `<alias>/json/` (#204, thanks @coconup).
+* New `jk04` type for old JK active balancers (JK04 protocol, e.g. JK-B2A16S, JK-B5A24S), untested on hardware. `jk` now rejects their frames with a hint instead of decoding them as JK02.
+* Fix: a standalone or Docker `options.json` without `mqtt_user` crashed at the MQTT connect; an unset user or password now means anonymous (#202, thanks @coconup).
+* New wired types `ant_uart` (2021+ ANT boards) and `ant_old_uart` (older boards), 19200 baud, untested on hardware.
+* `soh_estimator`: new `SoC gauge error` diagnostic, the BMS's SoC minus what each full charge or rest near empty says. A gauge that never resyncs shows up there (doc/SoC.md).
+* `impedance_estimator`, `soh_estimator`: the estimator code moved to `bmslib/estimators/`, which changes the code fingerprint of saved state, so saved Cell Resistance windows and Qmax/SoH segments are discarded once and relearned.
+
+## [2.29]
+
+* Fix (`ant`): a BLE fragment ending in byte `0x55` was taken as the frame end, so the whole reply was dropped and the read timed out; frames are now complete by length (#431).
+* Fix (`ant`): sub-zero temperatures read as ~65535 °C; probe and MOS temperatures are signed (#431, thanks @yosle for the protocol spec).
+* Fix: after a failed connect, the diagnostic scan ran on the default controller, not the configured `adapter:`; the scanner connect no longer starts a second scan, and drops `adapter:` on the ESPHome proxy stack.
+* `type: auto`: every connect, subscribe and write now has its own time limit; the overall limit is their sum. The old fixed 133 s could cut probing short. A stalled call ends detection.
+* Fix: a cancelled scanner connect left its Bluetooth scan running; the scanner is now stopped in every case.
+* `type: auto`: the receive buffer keeps only the newest 4 KiB, so a device flooding notifications during detection can't grow it without bound or slow every reply check.
+* `type: auto` now detects the `bm2` and `bm6` car battery monitors, so an Ancel BM200 finds its protocol by itself (#41).
+* Doc: the Ancel BM200 reads with `type: bm6`, not `bm2`; `bm2` now suggests `bm6` when no BM2 frame arrives. Thanks @BigDurl (#41).
 * Fix (`ble_stack: esphome`): one unreachable proxy held start-up forever, so nothing was polled. Start-up now waits at most 10 s; an offline proxy keeps reconnecting in the background (#430).
+* Fix: the 2.28 fix that saves state before an MQTT-watchdog exit almost never ran, because the event-loop check fired first; the final store now runs on that path too (#391).
 
 ## [2.28]
 

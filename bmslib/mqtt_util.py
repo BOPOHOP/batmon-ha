@@ -11,12 +11,11 @@ import queue
 import time
 import traceback
 from typing import Optional
-from unittest.mock import patch
 
 import paho.mqtt.client as paho
 
 from bmslib.bms import BmsSample, DeviceInfo, MIN_VALUE_EXPIRY
-from bmslib.bt import BtBms
+from bmslib.ble.bt import BtBms
 from bmslib.models.jk_settings import LABELS, SETTINGS, format_value
 from bmslib.util import get_logger
 from bmslib.wire.fields import (round_to_n, capitalize_words, is_none_or_nan,
@@ -24,28 +23,43 @@ from bmslib.wire.fields import (round_to_n, capitalize_words, is_none_or_nan,
 
 logger = get_logger()
 
-no_publish_fail_warn = False
+# mqtt_json_topics (off by default, #204): besides the per-metric topics, which HA
+# discovery reads, publish each group as one JSON object under <device>/json/ for
+# consumers that want a whole sample in one message. Under json/ and not at the
+# group's own path: a <device>/cell_voltages/# subscriber also matches
+# <device>/cell_voltages and would get JSON where it expects numbers.
+json_topics = False
+_json_warned = set()
 
 
-# We need to ensure that c encoder will not be launched
-@patch('json.encoder.c_make_encoder', None)
-def json_dumps_with_round_n(some_object, n=7):
-    # saving original method
-    of = json.encoder._make_iterencode
-
-    def inner(*args, **kwargs):
-        args = list(args)
-        # fifth argument is float formater which will we replace
-        args[4] = lambda o: str(round_to_n(o, n))
-        return of(*args, **kwargs)
-
-    with patch('json.encoder._make_iterencode', wraps=inner):
-        return json.dumps(some_object)
+def set_json_topics(on: bool):
+    global json_topics
+    json_topics = bool(on)
 
 
-def disable_warnings():
-    global no_publish_fail_warn
-    no_publish_fail_warn = True
+def publish_json(client, topic, obj):
+    """Publish `obj` as strict JSON (no NaN). An unserialisable value drops the
+    message with a warning, once per topic, instead of failing the sample."""
+    try:
+        data = json.dumps(obj, allow_nan=False, separators=(',', ':'))
+    except (TypeError, ValueError) as e:
+        if topic not in _json_warned:
+            _json_warned.add(topic)
+            logger.warning('mqtt_json_topics: %s not published: %s', topic, e)
+        return False
+    return mqtt_single_out(client, topic, data)
+
+
+def _json_num(x):
+    """A finite number, else None (JSON null). round_to_n returns the rounded
+    value as a string ('53.21'), which goes back to the number it spells."""
+    if isinstance(x, str):
+        try:
+            v = json.loads(x)
+        except ValueError:
+            return x
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else x
+    return None if is_none_or_nan(x) else x
 
 
 def remove_none_values(fields: dict):
@@ -83,20 +97,29 @@ def mqtt_single_out(client: paho.Client, topic, data, retain=False):
         return
 
     lv = _last_values.get(topic, None)
-    if lv and lv[1] == data and (time.time() - lv[0]) < (MIN_VALUE_EXPIRY / 2):
+    if lv and lv[1] == data and (time.monotonic() - lv[0]) < (MIN_VALUE_EXPIRY / 2):
         logger.debug('topic %s data not changed', topic)
         return False
 
     mqi: paho.MQTTMessageInfo = client.publish(topic, data, retain=retain)
     if mqi.rc != paho.MQTT_ERR_SUCCESS:
-        if not no_publish_fail_warn:
-            logger.warning('mqtt publish %s failed: %s %s', topic, mqi.rc, mqi)
+        logger.warning('mqtt publish %s failed: %s %s', topic, mqi.rc, mqi)
         return False
 
-    now = time.time()
-    _last_values[topic] = now, data
+    _last_values[topic] = time.monotonic(), data
     global _last_publish_time
-    _last_publish_time = now
+    # Wall time, not elapsed: main.py's publish watchdog compares it with time.time().
+    _last_publish_time = time.time()
+
+
+def forget_published(device_topic: str):
+    """Make the next mqtt_single_out() of this device's topics publish even an
+    unchanged value. After HA discovery the states must go out again: entities HA
+    just created have none, and the dedupe above would hold an unchanged value
+    back for up to MIN_VALUE_EXPIRY / 2."""
+    prefix = device_topic + '/'
+    for topic in [t for t in _last_values if t.startswith(prefix)]:
+        del _last_values[topic]
 
 
 def mqtt_last_publish_time():
@@ -105,43 +128,61 @@ def mqtt_last_publish_time():
 
 
 def publish_sample(client, device_topic, sample: BmsSample):
+    # j: the <device>/json/sample object. Its keys are the per-metric topic
+    # names; switches and alarms are nested objects; ON/OFF is true/false.
+    j = {}
     for k, v in sample_desc.items():
         topic = f"{device_topic}/{k}"
         s = round_to_n(getattr(sample, v['field']), v.get('significant_digits', 5))
         if not is_none_or_nan(s):
             mqtt_single_out(client, topic, s)
+            j[k] = _json_num(s)
 
     if sample.switches:
+        j['switch'] = {}
         for switch_name, switch_state in sample.switches.items():
             assert isinstance(switch_state, bool)
             topic = f"{device_topic}/switch/{switch_name}"
             mqtt_single_out(client, topic, 'ON' if switch_state else 'OFF')
+            j['switch'][switch_name] = switch_state
 
     if sample.alarms:
+        j['alarm'] = {}
         for alarm_name, alarm_state in sample.alarms.items():
             assert isinstance(alarm_state, bool)
             topic = f"{device_topic}/alarm/{alarm_name}"
             mqtt_single_out(client, topic, 'ON' if alarm_state else 'OFF')
+            j['alarm'][alarm_name] = alarm_state
 
     if sample.problem is not None:
         mqtt_single_out(client, f"{device_topic}/problem",
                         'ON' if sample.problem else 'OFF')
+        j['problem'] = bool(sample.problem)
     if sample.problem_code is not None:
         mqtt_single_out(client, f"{device_topic}/problem_code", sample.problem_code)
+        j['problem_code'] = sample.problem_code
 
     if sample.balancing_cells is not None:
         mqtt_single_out(client, f"{device_topic}/balancing", 'ON' if sample.balancing_cells else 'OFF')
         mqtt_single_out(client, f"{device_topic}/balancing_cells", balancing_cells_str(sample.balancing_cells))
+        j['balancing'] = bool(sample.balancing_cells)
+        j['balancing_cells'] = balancing_cells_str(sample.balancing_cells)
 
     if sample.battery_charging is not None:
         mqtt_single_out(client, f"{device_topic}/battery_charging",
                         'ON' if sample.battery_charging else 'OFF')
+        j['battery_charging'] = bool(sample.battery_charging)
     if sample.battery_mode is not None:
         mqtt_single_out(client, f"{device_topic}/battery_mode", sample.battery_mode)
+        j['battery_mode'] = sample.battery_mode
 
     for key, value in sample.extra_values.items():
         if not is_none_or_nan(value):
             mqtt_single_out(client, f"{device_topic}/{key}", value)
+            j[key] = value
+
+    if json_topics:
+        publish_json(client, f"{device_topic}/json/sample", j)
 
 
 def publish_cell_voltages(client, device_topic, voltages):
@@ -158,14 +199,19 @@ def publish_cell_voltages(client, device_topic, voltages):
         mqtt_single_out(client, topic, voltages[i] / 1000)
 
     stats = cell_stats(voltages)
+    st = {}
     if stats:
-        mqtt_single_out(client, f"{device_topic}/cell_voltages/min", stats['min_mv'] / 1000)
-        mqtt_single_out(client, f"{device_topic}/cell_voltages/min_index", stats['min_index'])
-        mqtt_single_out(client, f"{device_topic}/cell_voltages/max", stats['max_mv'] / 1000)
-        mqtt_single_out(client, f"{device_topic}/cell_voltages/max_index", stats['max_index'])
-        mqtt_single_out(client, f"{device_topic}/cell_voltages/delta", stats['delta_mv'] / 1000)
-        mqtt_single_out(client, f"{device_topic}/cell_voltages/average", stats['avg_mv'] / 1000)
-        mqtt_single_out(client, f"{device_topic}/cell_voltages/median", stats['median_mv'] / 1000)
+        st = dict(min=stats['min_mv'] / 1000, min_index=stats['min_index'], max=stats['max_mv'] / 1000,
+                  max_index=stats['max_index'], delta=stats['delta_mv'] / 1000, average=stats['avg_mv'] / 1000,
+                  median=stats['median_mv'] / 1000)
+        for k, v in st.items():
+            mqtt_single_out(client, f"{device_topic}/cell_voltages/{k}", v)
+
+    if json_topics:
+        # cells: [V] in cell order (cell 1 first), then the stats as on the per-metric topics
+        publish_json(client, f"{device_topic}/json/cell_voltages",
+                  dict(cells=[_json_num(v / 1000) for v in voltages],
+                       **{k: _json_num(v) for k, v in st.items()}))
 
 
 def publish_temperatures(client, device_topic, temperatures):
@@ -175,6 +221,11 @@ def publish_temperatures(client, device_topic, temperatures):
         topic = f"{device_topic}/temperatures/{i + 1}"
         if not is_none_or_nan(temperatures[i]):
             mqtt_single_out(client, topic, round_to_n(temperatures[i], 4))
+
+    if json_topics:
+        # [°C] in sensor order; a missing reading is null so the positions keep their sensors
+        publish_json(client, f"{device_topic}/json/temperatures",
+                  [None if is_none_or_nan(t) else _json_num(round_to_n(t, 4)) for t in temperatures])
 
 
 # An accepted impedance window is published once, not refreshed every cycle, so
@@ -192,20 +243,22 @@ def publish_cell_resistance(client, device_topic, value_mohm: Optional[float], a
         mqtt_single_out(client, f"{device_topic}/cell_resistance", round_to_n(value_mohm, 3))
 
 
-# Qmax/SoH (bmslib/qmax.py) is published once per accepted segment -- weeks
+# Qmax/SoH (bmslib/estimators/qmax.py) is published once per accepted segment -- weeks
 # apart at best -- and never refreshed. The entity expires with the estimate
 # itself: a year after the newest segment, the age limit of the median. An
 # estimate that may no longer go out is withdrawn before that (withdraw_qmax).
 QMAX_EXPIRE_S = 365 * 86400
 
 # offset_drift_pct is the drift of the ASSUMED offset offset_assumed_a (a tuning
-# constant or the rest reading), not a bound on the error (bmslib/qmax.py).
+# constant or the rest reading), not a bound on the error (bmslib/estimators/qmax.py).
+# offset_fitted_a: the counting offset measured between full charges and removed
+# from the newest segment, None before offset_fit_cycles reached the minimum.
 # anchors: what the newest segment ran between ('ocv->top': a rest near empty,
 # then a charge termination, doc/SoH.md); top_anchored: how many of the counted
 # segments used a top anchor, whose 100 % is full as the charger defines it.
 QMAX_ATTRIBUTES = ('segments', 'newest', 'limiting_cell', 'cell_spread_pct', 'min_dsoc', 'offset_assumed_a',
-                   'offset_drift_pct', 'capacity', 'capacity_source', 'plausibility_checked', 'anchors',
-                   'top_anchored')
+                   'offset_drift_pct', 'offset_fitted_a', 'offset_fit_cycles', 'capacity', 'capacity_source',
+                   'plausibility_checked', 'anchors', 'top_anchored')
 
 
 # A withdrawal is sent again this often for as long as nothing may be published.
@@ -237,6 +290,36 @@ def publish_qmax(client, device_topic, res: dict):
         mqtt_single_out(client, f"{device_topic}/soh_est", round_to_n(res['soh'], 4))
 
 
+# Last SoC gauge check (sampling.BmsSampler._check_gauge): kept while no new full charge or
+# rest comes, which can be weeks; then it expires rather than vouch for an old gauge.
+SOC_GAUGE_EXPIRE_S = 30 * 86400
+
+
+def publish_soc_gauge_error(client, device_topic, error_pp: float, attributes: dict):
+    """The BMS's SoC minus the SoC a full charge or a rest near empty says [pp]."""
+    mqtt_single_out(client, f"{device_topic}/soc_gauge_error/attributes", json.dumps(attributes))
+    mqtt_single_out(client, f"{device_topic}/soc_gauge_error", round(error_pp, 1))
+
+
+SOC_COUNT_EXPIRE_S = 600  # published every 30 s while known; unknown goes unavailable
+
+
+def publish_soc_count(client, device_topic, soc: float, attributes: dict):
+    """batmon's own SoC (bmslib/estimators/soc_count.py) [%]."""
+    mqtt_single_out(client, f"{device_topic}/soc_batmon/attributes", json.dumps(attributes))
+    mqtt_single_out(client, f"{device_topic}/soc_batmon", round(soc, 1))
+
+
+LINK_EXPIRE_S = 120  # 4 publish periods of BmsSampler.publish_link; more if samples are further apart
+LINK_DESC = {
+    'link/connects': dict(name="Link connects", state_class="total_increasing", icon="connection"),
+    'link/age': dict(name="Link age", device_class="duration", unit="s", state_class="measurement"),
+    'link/rssi': dict(name="Link RSSI", device_class="signal_strength", unit="dBm", state_class="measurement"),
+    'link/tx_power': dict(name="Link TX power", device_class="signal_strength", unit="dBm",
+                          state_class="measurement", icon="antenna"),
+}
+
+
 def hass_device_json(device_topic, device_info: DeviceInfo = None, display_name=None) -> dict:
     """The HA `device` block shared by all entities of one BMS."""
     return {
@@ -253,7 +336,8 @@ def hass_device_json(device_topic, device_info: DeviceInfo = None, display_name=
 def publish_hass_discovery(client, device_topic, expire_after_seconds: int, sample: BmsSample, num_cells,
                            temperatures,
                            device_info: DeviceInfo = None, set_soc=False, cell_resistance=False,
-                           pack_temp_est=False, soh_est=False, display_name=None, temperature_names=None):
+                           pack_temp_est=False, soh_est=False, display_name=None, temperature_names=None,
+                           link: Optional[dict] = None):
     discovery_msg = {}
 
     # HA discovery node_id must match [a-zA-Z0-9_-] (no slashes), so flatten
@@ -349,24 +433,42 @@ def publish_hass_discovery(client, device_topic, expire_after_seconds: int, samp
         _hass_discovery('meter/%s' % name, **m, long_expiry=True, precision=2)
 
     if cell_resistance:
-        # experimental, see bmslib/impedance.py: median per-cell resistance,
+        # experimental, see bmslib/estimators/impedance.py: median per-cell resistance,
         # normalised to 25 degC [mOhm]; the attributes say how
         _hass_discovery('cell_resistance', None, "mΩ", state_class="measurement", icon="resistor",
                         name="Cell Resistance", precision=2, expire_after=CELL_RESISTANCE_EXPIRE_S,
                         json_attributes_topic=f"{device_topic}/cell_resistance/attributes")
 
     if soh_est:
-        # experimental, see bmslib/qmax.py: capacity of the limiting cell [Ah], and
+        # experimental, see bmslib/estimators/qmax.py: capacity of the limiting cell [Ah], and
         # that against the design capacity (only published when one is known)
         _hass_discovery('qmax_est', None, "Ah", state_class="measurement", icon="battery-heart-variant",
                         name="Qmax (est.)", precision=1, expire_after=QMAX_EXPIRE_S,
                         json_attributes_topic=f"{device_topic}/qmax_est/attributes")
         _hass_discovery('soh_est', None, "%", state_class="measurement", icon="battery-heart-variant",
                         name="SoH (est.)", precision=1, expire_after=QMAX_EXPIRE_S)
+        # the BMS's SoC against each full charge / rest near empty the estimator finds (doc/SoC.md)
+        _hass_discovery('soc_gauge_error', None, "%", state_class="measurement", icon="gauge",
+                        name="SoC gauge error", precision=1, expire_after=SOC_GAUGE_EXPIRE_S,
+                        entity_category="diagnostic",
+                        json_attributes_topic=f"{device_topic}/soc_gauge_error/attributes")
+        _hass_discovery('soc_batmon', "battery", "%", state_class="measurement",
+                        name="SoC (batmon)", precision=1, expire_after=SOC_COUNT_EXPIRE_S,
+                        json_attributes_topic=f"{device_topic}/soc_batmon/attributes")
+
+    # keep_alive link diagnostics (bmslib/link_stats.py), published every 30 s. The age and
+    # RSSI expire while the link is down instead of showing the last link's values.
+    for k, desc in LINK_DESC.items():
+        if link and link.get(k) is not None:
+            _hass_discovery(k, desc.get('device_class'), desc.get('unit'), state_class=desc['state_class'],
+                            icon=desc.get('icon'), name=desc['name'],
+                            # expire_values_after: 0 turns expiry off for these too
+                            expire_after=max(LINK_EXPIRE_S, expire_after_seconds) if expire_after_seconds else None,
+                            entity_category="diagnostic")
 
     if pack_temp_est:
         # pack_temp_estimator: RC estimate of the cell temperature from MOS + ambient
-        # (bmslib/pack_temp_publisher.py publishes the state on this topic)
+        # (bmslib/estimators/pack_temp_publisher.py publishes the state on this topic)
         _hass_discovery('pack_temp_est', "temperature", "°C", state_class="measurement",
                         name="Pack Temp (RC est.)", precision=1)
 
@@ -587,7 +689,7 @@ class MqttSettingsPublisher:
         self.device_json = device_json
         self._discovered = None  # (exclude, writable) of the last discovery
         self._force_states = False  # next states() goes past the dedup (after a discovery)
-        self._resend_at = None  # time.time() for the one-time re-send after a discovery
+        self._resend_at = None  # monotonic deadline for the one-time re-send after a discovery
 
     def discovery(self):
         """Publish the settings discovery now; the next states() is forced."""
@@ -601,13 +703,13 @@ class MqttSettingsPublisher:
                                       removals=self._discovered != entity_set)
         self._discovered = entity_set
         self._force_states = True
-        self._resend_at = time.time() + SETTINGS_RESEND_AFTER_DISCOVERY_S
+        self._resend_at = time.monotonic() + SETTINGS_RESEND_AFTER_DISCOVERY_S
 
     def resend_after_discovery(self, settings: dict):
         """Called every sample: states sent right behind the configs can reach the broker before
         HA subscribed to the new entities' state topics (not retained, so lost); send them once
         more a moment after each discovery."""
-        if self._resend_at is None or not settings or time.time() < self._resend_at:
+        if self._resend_at is None or not settings or time.monotonic() < self._resend_at:
             return
         self._resend_at = None
         self.states(settings, force=True)
@@ -781,18 +883,3 @@ def mqtt_message_handler(client, userdata, message: paho.MQTTMessage):
         _message_queue.put((callback, payload))
     else:
         logger.warning("No callback for topic %s (payload %s)", message.topic, payload)
-
-
-def paho_monkey_patch():
-    def _handle_pingresp(self):
-        if self._in_packet['remaining_length'] != 0:
-            return paho.MQTT_ERR_PROTOCOL
-
-        # No longer waiting for a PINGRESP.
-        # self._ping_t = 0
-        self._easy_log(paho.MQTT_LOG_DEBUG, "Received PINGRESP (patched)")
-        return paho.MQTT_ERR_SUCCESS
-
-    paho.Client._handle_pingresp = _handle_pingresp
-
-    logger.debug("applied paho monkey patch _handle_pingresp")

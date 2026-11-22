@@ -1,6 +1,10 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base:latest
 FROM $BUILD_FROM
 
+# s6-overlay sends SIGKILL 3 s after SIGTERM by default, too short for batmon's
+# graceful stop (see `timeout:` in config.yaml, which must stay above this).
+ENV S6_KILL_GRACETIME=20000
+
 WORKDIR /app
 
 # Install requirements for add-on
@@ -67,7 +71,7 @@ RUN venv/bin/pip3 install bumble 'git+https://github.com/fl4p/bumble-bleak@1df84
 # Pure-Python, no deps. Activated at runtime via PYTHONPATH (addon_main.sh), same
 # as bumble-bleak. Best-effort: if the install fails, ble_stack=bluek warns and
 # falls back to bleak.
-RUN venv/bin/pip3 install 'git+https://github.com/fl4p/bluek@a206764' || true
+RUN venv/bin/pip3 install 'git+https://github.com/fl4p/bluek@04a03a8' || true
 # esphome (ble_stack: esphome): route BLE GATT through one or more ESPHome
 # Bluetooth Proxy devices. Uses habluetooth's BluetoothManager + bleak-esphome
 # and monkey-patches `bleak.BleakClient`/`BleakScanner` to habluetooth's
@@ -80,7 +84,7 @@ RUN venv/bin/pip3 install 'git+https://github.com/fl4p/bluek@a206764' || true
 # Best-effort install; if the venv build fails the addon warns and falls back
 # to bleak at runtime.
 RUN python3 -m venv venv_esphome \
- && venv_esphome/bin/pip3 install paho-mqtt==2.1.0 backoff crcmod pyserial \
+ && venv_esphome/bin/pip3 install paho-mqtt==2.1.0 backoff pyserial \
  && venv_esphome/bin/pip3 install 'bleak==3.0.2' 'habluetooth==6.26.11' 'bleak-esphome==4.1.0' \
     'aioesphomeapi==46.3.0' 'bleak-retry-connector==4.7.0' \
  && venv_esphome/bin/pip3 install influxdb \
@@ -96,8 +100,6 @@ RUN python3 -m venv venv_esphome \
 # python3-dev libffi-dev openssl-dev cargo rust pkgconfig`. We don't pull
 # those in (Rust adds ~400MB to every image), so on armv7 venv_esphome
 # typically won't build; addon_main.sh falls back to bleak.
-RUN . venv/bin/activate
-
 RUN chmod a+x addon_main.sh entrypoint.sh
 
 # entrypoint.sh dispatches: HA add-on base -> addon_main.sh via its

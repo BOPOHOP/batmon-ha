@@ -202,6 +202,14 @@ configuration:
       BMS-Fühler, oder pack_temp_estimator, wenn das BMS nur eine
       MOSFET-Temperatur meldet. Schaltet sich bei Akkus ab, die nicht LiFePO4
       sind.
+  cell_capacity_estimator:
+    name: Kapazität je Zelle schätzen (experimentell)
+    description: >-
+      Schätzt die Kapazität jeder Zelle in Ah, mit Unsicherheit, bei
+      LiFePO4-Akkus aus den Zellspannungen am Ende voller Ladungen und
+      tiefer Entladungen, bei denen eine Zelle fast leer wird. Nur in der
+      Web-Oberfläche. Liest die Zellspannungen öfter, solange Strom fließt.
+      Siehe doc/Cell Capacity.md.
   soh_estimator:
     name: Kapazität / SoH schätzen (experimentell)
     description: >-
@@ -238,3 +246,41 @@ configuration:
     description: >-
       Ein älterer Umgebungswert gilt als fehlend. Standard 600. Größer als das
       Sendeintervall der Temperatursensoren wählen.
+  mqtt_json_topics:
+    name: MQTT-JSON-Topics
+    description: >-
+      Jede Messung, die Zellspannungen, Temperaturen und Energiezähler
+      zusätzlich als ein JSON-Objekt pro Gerät unter <alias>/json/
+      veröffentlichen. Standardmäßig aus.
+  ble_request_timeout:
+    name: BLE-Anfrage-Timeout (s)
+    description: >-
+      Sekunden, die ein aiobmsble-Gerät (felicity, daly_ble und andere
+      Bibliothekstypen) für eine Antwort bekommt. Standard 5. Erhöhen (z. B.
+      12), wenn ein Gerät in Timeouts läuft. Gilt für alle solchen Geräte.
+  reconnect_interval_minutes:
+    name: Neuverbindungsintervall (min)
+    description: >-
+      Jede keep_alive-Verbindung alle N Minuten (±20 %) trennen und neu
+      aufbauen. So kann die nächste Verbindung einen anderen ESPHome-Proxy
+      wählen, oder ein BMS, das nach fester Verbindungsdauer hängen bleibt,
+      wird vorher neu verbunden. Jede Neuverbindung kostet einige Sekunden
+      Daten. Standardmäßig aus.
+  gui:
+    name: Weboberfläche
+    description: >-
+      Die batmon-Weboberfläche (Seitenleiste) bereitstellen. Unter Home
+      Assistant standardmäßig aus. Siehe doc/GUI.md.
+  gui_port:
+    name: Port der Weboberfläche
+    description: >-
+      Port für den Betrieb ohne Home Assistant. Unter Home Assistant ohne
+      Wirkung, dort stellt der Supervisor die Oberfläche über Ingress bereit.
+  gui_push_period:
+    name: Aktualisierungsintervall Weboberfläche (s)
+    description: Sekunden zwischen Live-Aktualisierungen der Weboberfläche. Standard ist das Veröffentlichungsintervall.
+  gui_allow_direct:
+    name: Direkter Zugriff auf die Weboberfläche
+    description: >-
+      Auch Verbindungen erlauben, die nicht über Home-Assistant-Ingress kommen.
+      Standardmäßig aus; eingeschaltet sind die Akkudaten im Netzwerk sichtbar.

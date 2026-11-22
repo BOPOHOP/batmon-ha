@@ -4,25 +4,27 @@ import json
 import math
 import random
 import re
-import sys
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from copy import copy
 from typing import Optional, List, Dict
 
 import bleak.exc
 import paho.mqtt.client
 
-import bmslib.bt
+import bmslib.ble.bt
 from bmslib.algorithm import create_algorithm
 from bmslib.bms import DeviceInfo, BmsSample, MIN_VALUE_EXPIRY
 from bmslib.cache.mem import mem_cache_deco
 from bmslib.group import BmsGroup, GroupNotReady
+from bmslib import mqtt_util
 from bmslib.jk_settings_service import NullSettingsPublisher
+from bmslib.link_stats import LinkStats
 from bmslib.mqtt_util import publish_sample, is_none_or_nan, publish_cell_voltages, publish_temperatures, publish_hass_discovery, \
     subscribe_switches, subscribe_set_soc, mqtt_single_out, publish_cell_resistance, publish_qmax, withdraw_qmax, \
-    QMAX_CLEAR_REPEAT_S, MqttSettingsPublisher, hass_device_json, subscribe_jk_settings
+    QMAX_CLEAR_REPEAT_S, MqttSettingsPublisher, hass_device_json, subscribe_jk_settings, publish_soc_gauge_error, \
+    publish_soc_count
 from bmslib.pwmath import Integrator, DiffAbsSum, LHQ
 from bmslib.util import get_logger, summarize_exc
 
@@ -72,10 +74,10 @@ async def bt_power_cycle(bms_name):
                    'bluetooth controller(s). This drops all BLE connections.', bms_name)
     powered_off = False
     try:
-        await asyncio.to_thread(bmslib.bt.bt_power, False)
+        await asyncio.to_thread(bmslib.ble.bt.bt_power, False)
         powered_off = True
         await asyncio.sleep(BT_POWER_CYCLE_SETTLE)  # settle before powering back up
-        await asyncio.to_thread(bmslib.bt.bt_power, True)
+        await asyncio.to_thread(bmslib.ble.bt.bt_power, True)
         await asyncio.sleep(BT_POWER_CYCLE_SETTLE)
     except asyncio.CancelledError:
         # main.py cancels the pending fetch loops whenever one of them returns.
@@ -84,13 +86,13 @@ async def bt_power_cycle(bms_name):
         if powered_off:
             logger.warning('bt power cycle cancelled while the controller was down, '
                            'powering back up')
-            asyncio.ensure_future(asyncio.to_thread(bmslib.bt.bt_power, True))
+            asyncio.ensure_future(asyncio.to_thread(bmslib.ble.bt.bt_power, True))
         raise
     except Exception as e:
         logger.error('bt power cycle failed: %s', str(e) or type(e).__name__)
         if powered_off:
             with contextlib.suppress(Exception):
-                await asyncio.to_thread(bmslib.bt.bt_power, True)
+                await asyncio.to_thread(bmslib.ble.bt.bt_power, True)
         return False
 
     logger.info('bt power cycle attempted (bluetoothctl does not report success)')
@@ -104,9 +106,6 @@ class PeriodicBoolSignal:
         self.state = True
 
     def __bool__(self):
-        return self.state
-
-    def get(self):
         return self.state
 
     def set_time(self, t):
@@ -140,6 +139,74 @@ class BmsSampleSink:
     def publish_meters(self, bms_name: str, readings: Dict[str, float]):
         raise NotImplementedError()
 
+    def publish_cell_capacity(self, bms_name: str, result: Optional[dict]):
+        """Per-cell capacity estimate (CellCapacityEstimator.result()); only the GUI shows it."""
+        pass
+
+    def publish_estimates(self, bms_name: str, estimates: dict):
+        """The other estimators' current values (BmsSampler._estimates()), on change; only the GUI shows them."""
+        pass
+
+
+PACK_TEMP_SAVE_S = 300.0  # store_pack_temp_state between shutdowns
+
+# SoC gauge check (BmsSampler._check_gauge): how much BMS SoC history is kept (a rest
+# anchor comes out when the rest ends, a cut-off one ~2 min after the cut), how old the
+# reading may be at the anchor's time, and from what error on the log warns.
+GAUGE_SOC_KEEP_S = 30 * 60.0
+GAUGE_SOC_MAX_AGE_S = 120.0
+GAUGE_WARN_PP = 10.0
+# The charge-limit check (_gauge_full): the highest cell held in CV at the top. On a pack
+# whose cells are not balanced at the top it is the only full charge there is: the
+# charger stops on that cell, the others never reach the Qmax anchor's every-cell
+# floor, so 100 % is where the highest cell is full (as a Victron monitor syncs).
+# Full: at GAUGE_FULL_CELL_MV or more, within GAUGE_FULL_BAND_MV, for GAUGE_FULL_HOLD_S
+# (no gap over GAUGE_FULL_GAP_S), while charging at GAUGE_FULL_I_MAX_C x capacity or
+# less (at 0.06C an LFP cell reads 3.45 V only in its last few %), 15-45 degC known (a
+# cold cell reads high early). Once per charge: re-armed below GAUGE_FULL_REARM_MV.
+GAUGE_FULL_CELL_MV = 3450.0
+GAUGE_FULL_BAND_MV = 25.0
+GAUGE_FULL_HOLD_S = 180.0
+GAUGE_FULL_GAP_S = 60.0
+GAUGE_FULL_I_MAX_C = 0.075
+GAUGE_FULL_REARM_MV = 3400.0
+GAUGE_FULL_TEMP = (15.0, 45.0)
+SOC_COUNT_PUBLISH_S = 30.0
+GAUGE_VOLT_PERIOD_S = 10.0  # _gauge_wants_voltages, as qmax's VOLTAGE_PERIOD_S
+# The empty end (_gauge_empty): a rest with the lowest cell at GAUGE_EMPTY_CELL_MV or
+# less. The OCV curve ends at ~3080 mV (its 0 %), and after a discharge a resting cell
+# only recovers upwards, by tens of mV: one still below 2950 mV after
+# GAUGE_EMPTY_REST_S has at most a percent or two left. 0 % from there, until a
+# deeper discharge says otherwise. Rest: every sample within REST_ABS_FACTOR x qmax's
+# rest current, no gap over GAUGE_FULL_GAP_S; at least GAUGE_EMPTY_TEMP_MIN (the
+# curve's range starts at 10 degC; a cold cell reads low). Once per discharge:
+# re-armed above GAUGE_EMPTY_REARM_MV.
+GAUGE_EMPTY_CELL_MV = 2950.0
+# 30 min, and the lowest cell at or under it for GAUGE_EMPTY_LOW_S in GAUGE_EMPTY_LOW_READINGS
+# readings: after 0.25C a 10 min rest still left 4 %, and single garbled readings
+# (1118-1500 mV) on full packs fired (bat-impedance report/empty_limit_check.md: with
+# these, p95 2.1 % and at most 3.4 % left, 119 rests on 19 packs).
+GAUGE_EMPTY_REST_S = 30 * 60.0
+GAUGE_EMPTY_LOW_S = 60.0
+GAUGE_EMPTY_LOW_READINGS = 3
+GAUGE_EMPTY_TEMP_MIN = 10.0
+GAUGE_EMPTY_REARM_MV = 3200.0
+# ... or under load: a cell reads its resting voltage less I x R, so at rest it would
+# read at most the loaded value plus I x GAUGE_EMPTY_R_MAX_OHM. Empty when that bound
+# is GAUGE_EMPTY_CELL_MV or less while the lowest cell stands at GAUGE_EMPTY_LOAD_MV
+# or less, discharging at up to GAUGE_EMPTY_LOAD_I_MAX_C, for GAUGE_EMPTY_LOAD_S
+# (GAUGE_EMPTY_LOAD_READINGS cell readings). R = GAUGE_EMPTY_R_OHM_AH / capacity: the
+# recovery after loads that ended in the bottom knee measured 1.15 Ohm*Ah median, 2.9
+# p95, 4.0 max (14 packs, report/empty_limit_check.md). A fixed resistance was ~3x low
+# on 100 Ah packs. 2750 mV, so that a load cut at 2.75 V still sets 0 %: 58 fires on 16
+# packs, 0.44 % left median, 2.1 % p95, 7.5 % max (a cell still recovering from a heavy
+# load, read at a light one); 2600 mV left at most 0.66 % but never fired before such a cut.
+GAUGE_EMPTY_LOAD_MV = 2750.0
+GAUGE_EMPTY_R_OHM_AH = 2.5
+GAUGE_EMPTY_LOAD_I_MAX_C = 0.2
+GAUGE_EMPTY_LOAD_S = 30.0
+GAUGE_EMPTY_LOAD_READINGS = 3
+GAUGE_SAME_CHARGE_S = 3600.0  # a Qmax full-charge anchor this close to a charge limit is the same charge
 
 class BmsSampler:
     """
@@ -147,7 +214,7 @@ class BmsSampler:
     Also updates meters.
     """
 
-    def __init__(self, bms: bmslib.bt.BtBms,
+    def __init__(self, bms: bmslib.ble.bt.BtBms,
                  mqtt_client: paho.mqtt.client.Client,
                  dt_max_seconds,
                  expire_after_seconds,
@@ -157,17 +224,20 @@ class BmsSampler:
                  sinks: Optional[List[BmsSampleSink]] = None,
                  algorithms: Optional[list] = None,
                  current_calibration_factor=1.0,
-                 over_power=None,
                  bms_group: Optional[BmsGroup] = None,
                  bt_power_cycle_on_error=False,
                  reconnect_interval_s: Optional[float] = None,
                  impedance_estimator=False,
                  impedance_state=None,
                  ambient_cache=None,
+                 pack_temp_state=None,
                  soh_estimator=False,
                  soh_state=None,
+                 soc_count_state=None,
                  design_capacity=None,
                  settings_service=None,
+                 cell_capacity_estimator=False,
+                 cell_capacity_state=None,
                  ):
 
         self.bms = bms
@@ -192,7 +262,6 @@ class BmsSampler:
         self.num_samples = 0
         self.bms_group = bms_group  # group, virtual, parent
         self.current_calibration_factor = current_calibration_factor
-        self.over_power = over_power or math.nan
 
         self.sinks = sinks or []
         self._last_error = None
@@ -204,13 +273,14 @@ class BmsSampler:
         self.period_discov = PeriodicBoolSignal(60 * 5)
         self.period_30s = PeriodicBoolSignal(period=30)
 
-        self._t_wd_reset = time.time()  # watchdog
+        self._t_wd_reset = time.monotonic()  # watchdog
         self._last_time_log = 0
 
         self._last_power = 0
         self._t_last_power_jump = 0
 
         self._num_errors = 0
+        self._in_call = 0  # 1 while __call__ runs (status())
         self._num_not_found = 0  # consecutive device-not-found, drives the retry backoff
         self._num_error_disconnects = 0  # consecutive error-forced reconnects, drives the power cycle
         self._time_next_retry = 0
@@ -227,6 +297,10 @@ class BmsSampler:
         self._reconnect_interval_s = reconnect_interval_s if reconnect_interval_s and reconnect_interval_s > 0 else None
         self._t_connected = 0.0
         self._reconnect_due_s = math.inf
+
+        # link diagnostics (connects, link age, RSSI on bluek); published for keep_alive links only
+        self.link = LinkStats(bms.name) if not bms.is_virtual else None
+        self._link_values: Optional[dict] = None  # last published, for HA discovery
 
         self.algorithm = None
         if algorithms:
@@ -252,8 +326,6 @@ class BmsSampler:
             if meter_state and meter.name in meter_state:
                 meter.restore(meter_state[meter.name]['reading'])
 
-        # self.power_stats = EWM(span=120, std_regularisation=0.1)
-
         # The per-device `capacity:` option [Ah] or None. The cell resistance
         # estimator falls back to the capacity the BMS reports (there it only
         # bounds the current); the Qmax/SoH estimator never does.
@@ -264,7 +336,7 @@ class BmsSampler:
         # aggregates of its members, which are estimated on their own.
         self.impedance = None
         if impedance_estimator and not bms.is_virtual:
-            from bmslib.impedance import CellResistanceEstimator
+            from bmslib.estimators.impedance import CellResistanceEstimator
             self.impedance = CellResistanceEstimator(bms.name)
             logger.info('%s: cell resistance estimator enabled (experimental)', bms.name)
             if impedance_state:
@@ -276,7 +348,7 @@ class BmsSampler:
         # `capacity:` option [Ah]; without it nothing is published.
         self.qmax = None
         if soh_estimator and not bms.is_virtual:
-            from bmslib.qmax import QmaxEstimator
+            from bmslib.estimators.qmax import QmaxEstimator
             self.qmax = QmaxEstimator(bms.name, design_capacity=design_capacity)
             logger.info('%s: Qmax/SoH estimator enabled (experimental), design capacity %s', bms.name,
                         ('%.1f Ah' % self.qmax.design_capacity) if self.qmax.design_capacity else
@@ -285,6 +357,41 @@ class BmsSampler:
             if soh_state:
                 self.qmax.restore(soh_state)
         self._qmax_saved = None
+
+        # Experimental per-cell capacity estimator (cell_capacity_estimator, off
+        # by default), real packs only. Shown in the GUI only.
+        self.cellcap = None
+        if cell_capacity_estimator and not bms.is_virtual:
+            from bmslib.estimators.cell_capacity import CellCapacityEstimator
+            self.cellcap = CellCapacityEstimator(bms.name, capacity=design_capacity)
+            logger.info('%s: per-cell capacity estimator enabled (experimental)', bms.name)
+            if cell_capacity_state:
+                self.cellcap.restore(cell_capacity_state)
+        self._cellcap_saved = None
+        self._cellcap_rev = None
+        # SoC gauge check (_check_gauge): anchors up to this time were already compared
+        # (restored ones are history); the BMS's SoC of the last minutes, (t, soc)
+        self._gauge_seen_t = max((a['t'] for a in self.qmax.anchors), default=None) if self.qmax else None
+        self._soc_hist = deque()
+        # charge-limit check (_gauge_full): the hold in progress [start, min mV, max mV,
+        # last t] and whether this charge may still give one
+        self._full_hold: Optional[list] = None
+        self._full_armed = True
+        self._full_reported_t: Optional[float] = None  # the last charge limit reported
+        self._empty_rest: Optional[list] = None  # _gauge_empty: [rest start, last t, low since, low readings]
+        self._empty_load: Optional[list] = None  # ... under load: [start, last cell reading t, readings]
+        self._empty_armed = True
+        self._gauge_cells: Optional[tuple] = None  # the last cell reading seen: t, lowest, highest
+        # batmon's own SoC (soc_count.py): set at each gauge check point, counted between
+        from bmslib.estimators.soc_count import SocCounter
+        self._soc_count = SocCounter(self.qmax.design_capacity) if self.qmax else None
+        if self._soc_count is not None and soc_count_state:
+            self._soc_count.restore(soc_count_state)
+            # a restart in a deep rest or a long charge must not report the same end again
+            self._full_armed = self._soc_count.armed.get('full', True)
+            self._empty_armed = self._soc_count.armed.get('empty', True)
+        self._soc_count_pub = None  # when it was last published
+        self._soc_count_saved = None
         # store_qmax_state runs on the loop and on the background thread; a
         # periodic save that took its snapshot before a counter write must not
         # land after the write's own save (rev3 review, F1)
@@ -301,12 +408,19 @@ class BmsSampler:
         # ignores a None client), so the impedance windows still get the tag.
         self._pack_temp_publisher = None
         self._pack_temp = None  # this iteration's estimate, None when it had no MOS reading
+        self._gauge_last = None  # the last SoC gauge check (_check_gauge), for the GUI
+        self._estimates_sent = None  # what publish_estimates last sent
         if ambient_cache is not None and not bms.is_virtual:
             from functools import partial
-            from bmslib.pack_temp_publisher import PackTempRCPublisher
+            from bmslib.estimators.pack_temp_publisher import PackTempRCPublisher
             self._pack_temp_publisher = PackTempRCPublisher(
                 device_topic=self.mqtt_topic_prefix, ambient=ambient_cache,
                 publish_fn=partial(mqtt_single_out, mqtt_client))
+            if pack_temp_state:
+                ok = self._pack_temp_publisher.estimator.restore(pack_temp_state)
+                logger.info('%s: pack temp estimate %s', bms.name, 'restored, warm-up continues' if ok else
+                            'state not usable, starts fresh')
+        self._pack_temp_saved = None  # time.time() of the last write
 
         temp_step = getattr(bms, 'TEMPERATURE_STEP', 0)
         temp_smooth = getattr(bms, 'TEMPERATURE_SMOOTH', 10)
@@ -329,7 +443,7 @@ class BmsSampler:
             return
         logger.info('%s periodic reconnect after %.0f s', bms.name, age)
         self._reconnect_due_s = math.inf  # once per connect, even if the teardown fails
-        async with bmslib.bt.ConnectLock:
+        async with bmslib.ble.bt.ConnectLock:
             await bms.force_disconnect()
 
     def status(self) -> dict:
@@ -341,7 +455,8 @@ class BmsSampler:
         return dict(
             connected=self.bms.is_connected,
             num_samples=self.num_samples,
-            num_errors=self._num_errors,
+            # __call__ counts a cycle as failed until it succeeds: one in flight is not an error
+            num_errors=max(0, self._num_errors - self._in_call),
             t_next_retry=self._time_next_retry,
             last_error=self._last_error,
             last_error_type=self._last_error_type,
@@ -365,6 +480,22 @@ class BmsSampler:
         store_impedance_state(self.bms.name, state)
         self._impedance_saved = js
 
+    def store_pack_temp_state(self, final=False):
+        """Save the pack temperature estimate, so a restart continues its warm-up (the cell resistance
+        estimator waits PACK_TEMP_WARMUP_S for it)."""
+        if self._pack_temp_publisher is None:
+            return
+        state = self._pack_temp_publisher.estimator.get_state()
+        if state['t_pack_c'] is None:
+            return
+        now = time.time()
+        # it changes every sample: write every PACK_TEMP_SAVE_S (restore() bridges up to an hour) and at shutdown
+        if not final and self._pack_temp_saved is not None and now - self._pack_temp_saved < PACK_TEMP_SAVE_S:
+            return
+        from bmslib.store import store_pack_temp_state
+        store_pack_temp_state(self.bms.name, state)
+        self._pack_temp_saved = now
+
     def store_qmax_state(self, final=False):
         """Save the Qmax/SoH estimator; same scheme as store_impedance_state.
         Its compact state carries the coulomb counter, so it changes (and is
@@ -379,6 +510,18 @@ class BmsSampler:
             from bmslib.store import store_qmax_state
             store_qmax_state(self.bms.name, state)
             self._qmax_saved = js
+
+    def store_cellcap_state(self, final=False):
+        """Save the per-cell capacity estimator, when it changed."""
+        if self.cellcap is None:
+            return
+        state = self.cellcap.get_state(full=final)
+        js = json.dumps(state, sort_keys=True)
+        if js == self._cellcap_saved:
+            return
+        from bmslib.store import store_cellcap_state
+        store_cellcap_state(self.bms.name, state)
+        self._cellcap_saved = js
 
     async def counter_write(self, why: str, write, capacity_change: bool = False):
         """Run `write()` (a coroutine function) that moves the BMS's charge
@@ -397,7 +540,7 @@ class BmsSampler:
                 try:
                     self.store_qmax_state()
                 except Exception as e:
-                    from bmslib.estimator_common import CounterWriteRefused
+                    from bmslib.estimators.common import CounterWriteRefused
                     logger.error('%s: %s not sent: the Qmax/SoH state could not be saved first: %s', self.bms.name,
                                  why, summarize_exc(e))
                     raise CounterWriteRefused(str(e)) from e
@@ -409,6 +552,13 @@ class BmsSampler:
         return {meter.name: dict(reading=meter.get()) for meter in self.meters}
 
     async def __call__(self):
+        self._in_call = 1
+        try:
+            return await self._call()
+        finally:
+            self._in_call = 0
+
+    async def _call(self):
         self._num_errors += 1
         t_now = time.time()
 
@@ -421,11 +571,13 @@ class BmsSampler:
                 self._num_not_found = 0
                 self._num_error_disconnects = 0
             return s
-        except (bmslib.bt.BleakDeviceNotFoundError, bmslib.bt.BleakNotFoundError) as e:
+        except (bmslib.ble.bt.BleakDeviceNotFoundError, bmslib.ble.bt.BleakNotFoundError) as e:
             # back off on the number of failed *connects*, not on _num_errors: the latter
             # also counts the cycles spent waiting in _sample_inner(), so the wait fed
             # itself and hit the 291 s cap after 3 failures (#391).
             self._num_not_found += 1
+            self._last_error_type = type(e).__name__
+            self._last_error = 'device not found'
             t_wait = 1.5 ** min(self._num_not_found + 4, 14)
             logger.error("%s device not found, retry in %d seconds (%s)", self.bms, t_wait, str(e) or type(e).__name__)
             self._time_next_retry = time.time() + t_wait
@@ -447,13 +599,13 @@ class BmsSampler:
 
         except Exception as ex:
             self._last_error_type = type(ex).__name__
-            self._last_error = summarize_exc(ex) if 'summarize_exc' in globals() else str(ex)
+            self._last_error = summarize_exc(ex)
             # Collapse the multi-page asyncio.wait_for traceback that masks the
             # real cause for connect/notify timeouts (see #367, #324). Full
             # exc_info kept for unexpected types where the trace is informative.
             short_trace_types = (TimeoutError, asyncio.TimeoutError, OSError,
                                  bleak.exc.BleakError)
-            if isinstance(ex, bmslib.bt.BleakCharacteristicNotFoundError):
+            if isinstance(ex, bmslib.ble.bt.BleakCharacteristicNotFoundError):
                 logger.error('%s error (#%d): %s', self.bms.name, self._num_errors,
                              str(ex) or type(ex).__name__)
             elif isinstance(ex, short_trace_types):
@@ -470,11 +622,11 @@ class BmsSampler:
             if isinstance(ex, short_trace_types) and (t_now - self._last_diag_t) > 30:
                 self._last_diag_t = t_now
                 logger.info('%s stack: Bleak %s, %s', self.bms.name,
-                            bmslib.bt.bleak_version(),
-                            bmslib.bt.bt_stack_version())
+                            bmslib.ble.bt.bleak_version(),
+                            bmslib.ble.bt.bt_stack_version())
                 if self.bms.address != 'serial':
                     try:
-                        await bmslib.bt.bt_diagnostics(
+                        await bmslib.ble.bt.bt_diagnostics(
                             self.bms.address, getattr(self.bms, '_adapter', None),
                             logger, timeout=3.0)
                     except Exception as de:
@@ -483,7 +635,7 @@ class BmsSampler:
 
             bms = self.bms
             t_interact = max(self._t_wd_reset, self.bms.connect_time)
-            if bms.is_connected and time.time() - t_interact > 2 * max(MIN_VALUE_EXPIRY, self.expire_after_seconds):
+            if bms.is_connected and time.monotonic() - t_interact > 2 * max(MIN_VALUE_EXPIRY, self.expire_after_seconds):
                 logger.warning('%s disconnect because no data has been flowing for some time', bms.name)
                 await bms.disconnect()
 
@@ -548,7 +700,13 @@ class BmsSampler:
         if not was_connected and not bms.is_virtual:
             logger.debug('connecting bms %s', bms)
 
+        connect_time_before = getattr(bms, 'connect_time', None)
+
         async with bms:
+            if self.link is not None:
+                self.link.observe(was_connected, connect_time_before, getattr(bms, 'connect_time', None),
+                                  getattr(bms, 'client', None))
+
             # a successful connect ends the not-found streak. don't wait for a good
             # sample: _sample_inner returns None for a healthy BMS whose fetch_voltages
             # fails (err below), which would carry the old streak forever (#391).
@@ -596,8 +754,6 @@ class BmsSampler:
             # discharging P>0
             self.power_integrator_charge += (t_hour, abs(min(0, sample.power)) * 1e-3)  # kWh
             self.power_integrator_discharge += (t_hour, abs(max(0, sample.power)) * 1e-3)  # kWh
-
-            # self.power_stats.add(sample.power)
 
             if (self.sinks or self.bms_group) and not sample.temperatures:
                 sample.temperatures = await self._fetch_temperatures_cached()
@@ -730,9 +886,12 @@ class BmsSampler:
 
                 return voltages
 
-            if self.sinks:
+            # only sinks that want cell voltages on every sample cause a fetch here;
+            # the others get them below if something else fetched them this cycle
+            voltage_sinks = [s for s in self.sinks if s.wants_voltages_every_sample]
+            if voltage_sinks:
                 voltages = await cached_fetch_voltages()
-                for sink in self.sinks:
+                for sink in voltage_sinks:
                     sink.publish_voltages(bms.name, voltages)
 
             if self.impedance is not None and self.impedance.enabled:
@@ -744,32 +903,37 @@ class BmsSampler:
             if self.qmax is not None and self.qmax.enabled:
                 # cell voltages are only needed near rest, and at most every
                 # 10 s; use them when they were fetched anyway
-                if not voltages and self.qmax.wants_voltages(sample.timestamp, current_native):
+                if not voltages and (self.qmax.wants_voltages(sample.timestamp, current_native)
+                                     or self._gauge_wants_voltages(sample.timestamp)):
                     voltages = await cached_fetch_voltages(optional=True)
                 await self._feed_qmax(sample, current_native, voltages)
             elif self.qmax is not None:
                 self._withdraw_qmax()  # disabled (also restored disabled): clear what an earlier run published
 
-            # z_score = self.power_stats.z_score(sample.power)
-            # if abs(z_score) > 12:
-            #    logger.info('%s Power z_score %.1f (avg=%.0f std=%.2f last=%.0f)', bms.name, z_score, self.power_stats.avg.value, self.power_stats.stddev, sample.power)
+            if self.cellcap is not None and self.cellcap.enabled:
+                if not voltages and self.cellcap.wants_voltages(sample.timestamp, current_native):
+                    voltages = await cached_fetch_voltages(optional=True)
+                self._feed_cellcap(sample, current_native, voltages)
+            elif self.cellcap is not None:
+                # disabled, including restored disabled: publish the reason once, so the
+                # GUI says why nothing is coming rather than nothing at all. qmax has
+                # _withdraw_qmax() for the same job.
+                self._publish_cellcap()
+
+            self._publish_estimates()
 
             PWR_CHG_REG = 120  # regularisation to suppress changes when power is low
             PWR_CHG_HOLD = 4  # time in seconds to keep high frequency sampling after a power jump. this helps capture power transients and noise wave form
             power_chg = (sample.power - self._last_power) / (abs(self._last_power) + PWR_CHG_REG)
             if not bms.is_virtual and abs(power_chg) > 0.15 and abs(sample.power) > abs(self._last_power):
-                if bms.verbose_log or (
-                        not self.period_pub and (t_now - self._t_last_power_jump) > PWR_CHG_HOLD * 10):
+                if bms.verbose_log:
                     logger.info('%s Power jump/noise %.0f %% (prev=%.0f last=%.0f, REG=%.0f)', bms.name,
                                 power_chg * 100,
                                 self._last_power, sample.power, PWR_CHG_REG)
                 self._t_last_power_jump = t_now
             self._last_power = sample.power
 
-            if self.period_discov or self.period_pub or \
-                    (t_now - self._t_last_power_jump) < PWR_CHG_HOLD or abs(sample.power) > self.over_power:
-                self._t_pub = t_now
-
+            if self.period_discov or self.period_pub or (t_now - self._t_last_power_jump) < PWR_CHG_HOLD:
                 sample = self.downsampler.pop()
 
                 publish_sample(mqtt_client, device_topic=self.mqtt_topic_prefix, sample=sample)
@@ -797,8 +961,19 @@ class BmsSampler:
                                 ','.join(map(str, voltages)) if voltages else voltages,
                                 sample.temperatures)
 
+            if voltages:
+                for sink in self.sinks:
+                    if sink.wants_voltages_every_sample:
+                        continue
+                    try:
+                        sink.publish_voltages(bms.name, voltages)
+                    except Exception as e:
+                        logger.error('sink %s publish_voltages failed: %s',
+                                     type(sink).__name__, summarize_exc(e))
+
             if self.period_discov or self.period_30s:
                 self.publish_meters()
+                await self.update_link()
 
             # publish home assistant discovery every 60 samples
             if self.period_discov:
@@ -818,6 +993,7 @@ class BmsSampler:
                     soh_est=self.qmax is not None and self.qmax.enabled,
                     display_name=getattr(bms, 'display_name', None),
                     temperature_names=getattr(bms, 'temperature_names', None),
+                    link=self._link_values,
                 )
 
                 settings = getattr(bms, 'settings', None)
@@ -826,7 +1002,9 @@ class BmsSampler:
                     self.settings_publisher.exclude = self._settings_excluded
                     self.settings_publisher.discovery()
 
-                # publish sample again after discovery
+                # Every state must go out again after discovery, unchanged or not: entities HA
+                # just created have none. With a fast publish period the next cycle does that.
+                mqtt_util.forget_published(self.mqtt_topic_prefix)
                 if self.period_pub.period > 2:
                     await asyncio.sleep(1)
                     publish_sample(mqtt_client, device_topic=self.mqtt_topic_prefix, sample=sample)
@@ -835,9 +1013,16 @@ class BmsSampler:
                     # send them again so entities HA just created show a value now
                     self.settings_publisher.states(settings, force=True)
 
+            if self.period_discov or self.period_30s:
+                # after the discovery above, so an entity HA just created gets its state now
+                self.publish_link()
+
         self.num_samples += 1
         t_disc = time.time()
-        self._t_wd_reset = sample.timestamp or t_disc
+        # Elapsed time, not the sample's own (wall) timestamp: the watchdog below
+        # asks whether data is still arriving, which a clock correction must not
+        # answer differently.
+        self._t_wd_reset = time.monotonic()
 
         self.period_pub.set_time(t_now)
         self.period_30s.set_time(t_now)
@@ -881,10 +1066,75 @@ class BmsSampler:
             publish_cell_resistance(self.mqtt_client, device_topic=self.mqtt_topic_prefix, value_mohm=r,
                                     attributes=attrs)
 
+    def _feed_cellcap(self, sample: BmsSample, current: float, voltages):
+        est = self.cellcap
+        try:
+            est.add(sample.timestamp, current, voltages or None, counter=sample.charge)
+        except Exception as e:
+            # an estimator bug must not kill sampling
+            logger.error('%s: cell capacity estimator failed, disabled: %s', self.bms.name, summarize_exc(e),
+                         exc_info=True)
+            est.disable('internal error', persistent=False)
+        self._publish_cellcap()
+
+    def _publish_cellcap(self):
+        """Publish the estimator's current result when it has changed: the per-cell
+        values, or {'disabled': why} once it is off."""
+        est = self.cellcap
+        if est.rev != self._cellcap_rev:
+            self._cellcap_rev = est.rev
+            res = est.result()
+            for sink in self.sinks:
+                try:
+                    sink.publish_cell_capacity(self.bms.name, res)
+                except Exception as e:
+                    logger.error('sink %s publish_cell_capacity failed: %s', type(sink).__name__, summarize_exc(e))
+
+    def _estimates(self) -> dict:
+        """What the estimators would publish now, for the GUI: read off their state each sample, so a
+        restored, withdrawn or disabled estimate shows the same as in Home Assistant."""
+        out = {}
+        q = self.qmax
+        if q is not None and q.enabled:
+            r = q.result()
+            if r is not None:
+                # an unknown scalar is an absent key, never null (doc/GUI.md)
+                out['soh'] = {k: r[k] for k in ('qmax', 'soh', 'capacity', 'segments', 'newest_t', 'limiting_cell')
+                              if r.get(k) is not None}
+        if self._gauge_last is not None and q is not None and q.enabled:
+            out['soc_gauge_error'] = self._gauge_last
+        imp = self.impedance
+        if imp is not None and imp.enabled:
+            v = imp.value
+            if v is not None:
+                from bmslib.estimators.impedance import normalised_r
+                out['cell_resistance'] = dict(mohm=round(v, 3),
+                                              windows=sum(normalised_r(w) is not None for w in imp.windows))
+        if self._pack_temp is not None and math.isfinite(self._pack_temp):
+            out['pack_temp'] = dict(c=round(self._pack_temp, 1))
+        return out
+
+    def _publish_estimates(self):
+        if not self.sinks:
+            return
+        try:
+            est = self._estimates()
+        except Exception as e:
+            logger.error('%s: reading the estimates failed: %s', self.bms.name, summarize_exc(e), exc_info=True)
+            return
+        if est == self._estimates_sent:
+            return
+        self._estimates_sent = est
+        for sink in self.sinks:
+            try:
+                sink.publish_estimates(self.bms.name, est)
+            except Exception as e:
+                logger.error('sink %s publish_estimates failed: %s', type(sink).__name__, summarize_exc(e))
+
     async def _qmax_temperature(self, sample: BmsSample):
         """(best cell temperature known or None, whether it is the MOSFET's):
         qmax.best_temperature."""
-        from bmslib.qmax import best_temperature
+        from bmslib.estimators.qmax import best_temperature
         if self._pack_temp is not None and math.isfinite(self._pack_temp):
             return best_temperature(self._pack_temp, None, None)
         # sample.temperatures is only filled when a sink or a group wanted it
@@ -895,6 +1145,7 @@ class BmsSampler:
         est = self.qmax
         if est is None:
             return
+        temp, temp_mos = None, False
         try:
             temp, temp_mos = await self._qmax_temperature(sample)
             r = est.add_sample(sample, current, voltages, temp, temp_mos)
@@ -904,11 +1155,239 @@ class BmsSampler:
                          exc_info=True)
             est.disable('internal error', persistent=False)
             r = None
+        # charge-positive, from the native current: sample.current is after invert_current
+        i_chg = -float(current) if current is not None and math.isfinite(current) else None
+        cells = [v for v in (voltages or ()) if v is not None and math.isfinite(v) and v > 0]
+        if cells:
+            self._gauge_cells = (sample.timestamp, min(cells), max(cells))
+        self._check_gauge(sample)
+        self._gauge_full(sample, i_chg, voltages, temp if not temp_mos else None)
+        self._gauge_empty(sample, i_chg, voltages, temp if not temp_mos else None)
+        self._count_soc(sample, i_chg)
         if r is not None:
             self._qmax_clear = None  # a new estimate replaces the cleared one
             publish_qmax(self.mqtt_client, device_topic=self.mqtt_topic_prefix, res=r)
         else:
             self._withdraw_qmax()
+
+    def _gauge_wants_voltages(self, t: float) -> bool:
+        """Cell voltages for the limit checks every GAUGE_VOLT_PERIOD_S near
+        either end (the last reading's lowest cell at GAUGE_EMPTY_REARM_MV or
+        less, or highest at GAUGE_FULL_REARM_MV or more), or when none was
+        seen yet. qmax fetches them only near rest and while charging, not
+        under a discharge, where the load variant needs them."""
+        c = self._gauge_cells
+        if c is not None and 0 <= t - c[0] < GAUGE_VOLT_PERIOD_S:
+            return False
+        return c is None or c[1] <= GAUGE_EMPTY_REARM_MV or c[2] >= GAUGE_FULL_REARM_MV
+
+    def _count_soc(self, sample: BmsSample, i_chg: Optional[float]):
+        """i_chg: the charge-positive current [A]."""
+        sc = self._soc_count
+        if sc is None:
+            return
+        t = sample.timestamp
+        if self._soc_count_pub is not None and t < self._soc_count_pub:  # the clock stepped back
+            self._soc_count_pub = None
+        if self._soc_count_pub is None or t - self._soc_count_pub >= SOC_COUNT_PUBLISH_S:
+            res = self.qmax.result() if self.qmax.enabled else None
+            if res is not None and res.get('qmax'):
+                sc.set_capacity(res['qmax'], 'qmax')
+            elif sc.usable() is not None:
+                sc.set_capacity(sc.usable(), 'usable')
+            else:
+                sc.set_capacity(self.qmax.design_capacity, 'option')
+        v = sc.add(t, i_chg, sample.charge)
+        if v is None or sc.capacity is None or (self._soc_count_pub is not None and t - self._soc_count_pub < SOC_COUNT_PUBLISH_S):
+            return
+        self._soc_count_pub = t
+        publish_soc_count(self.mqtt_client, device_topic=self.mqtt_topic_prefix, soc=v, attributes=dict(
+            set_by=sc.anchor and sc.anchor['kind'], set_at=sc.anchor and sc.anchor['t'],
+            set_to=sc.anchor and sc.anchor['soc'], capacity=round(sc.capacity, 1), capacity_source=sc.capacity_source,
+            usable_capacity=sc.usable(), usable_spans=len(sc.spans)))
+
+    def store_soc_count_state(self, final=False):
+        if self._soc_count is None:
+            return
+        self._soc_count.armed = dict(full=self._full_armed, empty=self._empty_armed)
+        state = self._soc_count.get_state()
+        js = json.dumps(state, sort_keys=True)
+        if js == self._soc_count_saved:
+            return
+        from bmslib.store import store_soc_count_state
+        store_soc_count_state(self.bms.name, state)
+        self._soc_count_saved = js
+
+    def _check_gauge(self, sample: BmsSample):
+        """Compare the BMS's SoC with every new anchor of the Qmax estimator (a
+        guarded full charge = 100 %, or a long rest read off the OCV curve near
+        empty; the lowest cell, the one that ends a discharge) and publish the
+        difference. No counting and no capacity: a gauge that never resyncs
+        shows up at the next anchor (doc/SoC.md). The BMS's SoC is the last one
+        at or before the anchor's own time, at most GAUGE_SOC_MAX_AGE_S older;
+        none, and the anchor is not compared."""
+        est = self.qmax
+        if est is None:
+            return
+        t = sample.timestamp
+        if sample.soc is not None and math.isfinite(sample.soc):
+            self._soc_hist.append((t, float(sample.soc)))
+        while self._soc_hist and self._soc_hist[0][0] < t - GAUGE_SOC_KEEP_S:
+            self._soc_hist.popleft()
+        for a in list(est.anchors):
+            if self._gauge_seen_t is not None and a['t'] <= self._gauge_seen_t:
+                continue
+            self._gauge_seen_t = a['t']
+            before = [x for x in self._soc_hist if x[0] <= a['t']]
+            if not before or a['t'] - before[-1][0] > GAUGE_SOC_MAX_AGE_S:
+                logger.info('%s: SoC gauge not checked at the %s anchor of %s: no BMS SoC from then',
+                            self.bms.name, a['kind'], a['t'])
+                continue
+            what = 'a full charge' if a['kind'] == 'top' else 'a rest near empty'
+            soc = min(a['soc'])
+            if a['kind'] == 'top' and self._full_reported_t is not None \
+                    and abs(a['t'] - self._full_reported_t) <= GAUGE_SAME_CHARGE_S:
+                # the charge limit of the same charge was already reported (also 100 %)
+                logger.info('%s: SoC gauge: the full-charge anchor of %s is the charge limit already reported',
+                            self.bms.name, a['t'])
+            else:
+                self._gauge_report(a['kind'], what, a['t'], before[-1][1], soc)
+            sc = self._soc_count
+            if sc is not None and sc.capacity and a.get('epoch') == est.epoch and 'q' in a:
+                # the anchor lies in the past (a rest is known when it ends): count on from it
+                # with qmax's own count since (charge-positive, the same samples)
+                sc.set(t, soc + 100.0 * (est.q_ah - a['q']) / sc.capacity, a['kind'])
+
+    def _gauge_report(self, kind: str, what: str, t: float, bms_soc: float, soc: float, **extra):
+        err = bms_soc - soc
+        (logger.warning if abs(err) >= GAUGE_WARN_PP else logger.info)(
+            '%s: the BMS reads SoC %.1f %% at %s that says %.1f %% (gauge error %+.1f pp)%s', self.bms.name,
+            bms_soc, what, soc, err, '; set SOC can correct it' if abs(err) >= GAUGE_WARN_PP else '')
+        self._gauge_last = dict(pp=round(err, 1), anchor=kind, t=t, bms_soc=round(bms_soc, 1), soc=round(soc, 1))
+        publish_soc_gauge_error(self.mqtt_client, device_topic=self.mqtt_topic_prefix, error_pp=err,
+                                attributes=dict(anchor=kind, anchor_time=t, anchor_soc=round(soc, 1),
+                                                bms_soc=round(bms_soc, 1), **extra))
+
+    def _gauge_full(self, sample: BmsSample, i: Optional[float], voltages, temp: Optional[float]):
+        """The charge-limit check (GAUGE_FULL_*): the highest cell held full in
+        CV is 100 %, whatever the other cells read. i: the charge-positive
+        current [A]. Unknown current, capacity, SoC or temperature never count
+        as full; they end a hold. Cell voltages come every ~10 s at most (qmax
+        wants_voltages), so a sample without them only checks the rest; the
+        hold is measured between cell readings (GAUGE_FULL_GAP_S)."""
+        t, cap, soc = sample.timestamp, self.qmax.design_capacity, sample.soc
+        cells = [v for v in (voltages or ()) if v is not None and math.isfinite(v) and v > 0]
+        ok = (self._full_armed and cap and i is not None and 0 < i <= GAUGE_FULL_I_MAX_C * cap
+              and temp is not None and GAUGE_FULL_TEMP[0] <= temp <= GAUGE_FULL_TEMP[1]
+              and soc is not None and math.isfinite(soc))
+        if not cells:
+            if not ok:
+                self._full_hold = None
+            return
+        hi = max(cells)
+        from bmslib.estimators.qmax import median as _median, TOP_MEDIAN_MIN_MV
+        med = _median(cells)
+        if hi < GAUGE_FULL_REARM_MV:
+            self._full_armed = True  # (below GAUGE_FULL_CELL_MV: not ok anyway)
+        ok = ok and hi >= GAUGE_FULL_CELL_MV and med >= TOP_MEDIAN_MIN_MV
+        h = self._full_hold
+        if not ok or (h is not None and t - h[3] > GAUGE_FULL_GAP_S):
+            self._full_hold = h = None
+            if not ok:
+                return
+        if h is None:
+            self._full_hold = h = [t, hi, hi, t]
+        h[1], h[2], h[3] = min(h[1], hi), max(h[2], hi), t
+        if h[2] - h[1] > GAUGE_FULL_BAND_MV:  # still rising (or a spike): the hold starts again
+            self._full_hold = h = [t, hi, hi, t]
+        if t - h[0] < GAUGE_FULL_HOLD_S:
+            return
+        self._full_armed, self._full_hold = False, None
+        self._full_reported_t = t
+        self._limit_set(t, 100.0, 'charge_limit')
+        lo = min(cells)
+        self._gauge_report('charge_limit', 'the end of a charge (highest cell %.0f mV held, lowest %.0f mV)' % (hi, lo),
+                           t, float(soc), 100.0, cell_high_mv=round(hi), cell_low_mv=round(lo),
+                           current=round(float(i), 1))
+
+    def _limit_set(self, t: float, soc: float, kind: str):
+        sc = self._soc_count
+        if sc is None:
+            return
+        span = sc.set(t, soc, kind, ref=self.qmax.design_capacity)
+        if span is not None:
+            logger.info('%s: usable capacity: %.1f Ah from the last %s to this %s (median of %d: %.1f Ah)',
+                        self.bms.name, span, 'discharge limit' if kind == 'charge_limit' else 'charge limit',
+                        kind.replace('_', ' '), len(sc.spans), sc.usable())
+
+    def _gauge_empty(self, sample: BmsSample, i: Optional[float], voltages, temp: Optional[float]):
+        """The empty end (GAUGE_EMPTY_*): a rest with the lowest cell below the
+        OCV curve's foot is 0 %, whatever the other cells read. i: the
+        charge-positive current [A]. Unknown current, SoC or temperature end
+        the rest; samples without cell voltages only check those. Under load:
+        _gauge_empty_load."""
+        self._gauge_empty_load(sample, i, voltages, temp)
+        t, soc = sample.timestamp, sample.soc
+        est = self.qmax
+        from bmslib.estimators.qmax import REST_ABS_FACTOR
+        rest = REST_ABS_FACTOR * est.rest_current()
+        ok = (self._empty_armed and i is not None and abs(i) <= rest and temp is not None
+              and temp >= GAUGE_EMPTY_TEMP_MIN and soc is not None and math.isfinite(soc))
+        r = self._empty_rest
+        if not ok or (r is not None and t - r[1] > GAUGE_FULL_GAP_S):
+            self._empty_rest = r = None
+        cells = [v for v in (voltages or ()) if v is not None and math.isfinite(v) and v > 0]
+        if cells and min(cells) > GAUGE_EMPTY_REARM_MV:
+            self._empty_armed = True
+        if not ok:
+            return
+        if r is None:
+            self._empty_rest = r = [t, t, None, 0]
+        r[1] = t
+        if not cells:
+            return
+        if min(cells) > GAUGE_EMPTY_CELL_MV:
+            r[2], r[3] = None, 0  # one reading above ends the low run (a garbled low one cannot fire alone)
+            return
+        if r[2] is None:
+            r[2] = t
+        r[3] += 1
+        if t - r[0] < GAUGE_EMPTY_REST_S or t - r[2] < GAUGE_EMPTY_LOW_S or r[3] < GAUGE_EMPTY_LOW_READINGS:
+            return
+        self._empty_armed, self._empty_rest = False, None
+        lo, hi = min(cells), max(cells)
+        self._limit_set(t, 0.0, 'discharge_limit')
+        self._gauge_report('discharge_limit', 'a rest with the lowest cell empty (%.0f mV, highest %.0f mV)' % (lo, hi),
+                           t, float(soc), 0.0, cell_low_mv=round(lo), cell_high_mv=round(hi))
+
+    def _gauge_empty_load(self, sample: BmsSample, i: Optional[float], voltages, temp: Optional[float]):
+        """The empty end under load (GAUGE_EMPTY_LOAD_*, GAUGE_EMPTY_R_MAX_OHM).
+        Every cell reading must pass; one that does not, a current outside the
+        band, an unknown SoC or temperature, or a gap ends it."""
+        t, soc, cap = sample.timestamp, sample.soc, self.qmax.design_capacity
+        ok = (self._empty_armed and cap and i is not None and -GAUGE_EMPTY_LOAD_I_MAX_C * cap <= i < 0
+              and temp is not None and temp >= GAUGE_EMPTY_TEMP_MIN and soc is not None and math.isfinite(soc))
+        r = self._empty_load
+        cells = [v for v in (voltages or ()) if v is not None and math.isfinite(v) and v > 0]
+        if cells and ok:
+            lo = min(cells)
+            ok = lo <= GAUGE_EMPTY_LOAD_MV and lo + 1000.0 * abs(i) * GAUGE_EMPTY_R_OHM_AH / cap <= GAUGE_EMPTY_CELL_MV
+        if not ok or (r is not None and t - r[1] > GAUGE_FULL_GAP_S):
+            self._empty_load = None
+            return
+        if not cells:
+            return  # (the current was checked; the hold runs from cell reading to cell reading)
+        if r is None:
+            self._empty_load = r = [t, t, 0]
+        r[1], r[2] = t, r[2] + 1
+        if t - r[0] < GAUGE_EMPTY_LOAD_S or r[2] < GAUGE_EMPTY_LOAD_READINGS:
+            return
+        self._empty_armed, self._empty_load, self._empty_rest = False, None, None
+        lo, hi = min(cells), max(cells)
+        self._limit_set(t, 0.0, 'discharge_limit')
+        self._gauge_report('discharge_limit', 'a load with the lowest cell empty (%.0f mV at %.1f A, highest %.0f mV)'
+                           % (lo, -i, hi), t, float(soc), 0.0, cell_low_mv=round(lo), cell_high_mv=round(hi),
+                           current=round(float(i), 1))
 
     def _withdraw_qmax(self):
         """Clear what may no longer be published (the estimator says why, once)
@@ -926,14 +1405,38 @@ class BmsSampler:
         if withdraw_qmax(self.mqtt_client, device_topic=self.mqtt_topic_prefix):
             c[1] = now
 
+    def _link_published(self) -> bool:
+        bms = self.bms
+        return self.link is not None and bool(getattr(bms, 'keep_alive', False))
+
+    async def update_link(self):
+        """Read the link diagnostics for publish_link() and the HA discovery.
+        Only for keep_alive: without it every sample is its own short
+        connection, so the age and count say nothing."""
+        if not self._link_published():
+            self._link_values = None
+            return
+        connected = bool(self.bms.is_connected)
+        if connected:
+            await self.link.poll_conn_info(self.bms.client, getattr(self.bms, 'address', None))
+        self._link_values = self.link.values(connected)
+
+    def publish_link(self):
+        for k, v in (self._link_values or {}).items():
+            mqtt_single_out(self.mqtt_client, f"{self.mqtt_topic_prefix}/{k}", v)
+
     def publish_meters(self):
         device_topic = self.mqtt_topic_prefix
+        j = {}
         for meter in self.meters:
             topic = f"{device_topic}/meter/{meter.name}"
             s = meter.get()
             if is_none_or_nan(s):
                 continue  # e.g. a monitor without current sensor (bm6) never feeds the Ah/kWh meters
             mqtt_single_out(self.mqtt_client, topic, round(s, 3))
+            j[meter.name] = round(s, 3)
+        if mqtt_util.json_topics:
+            mqtt_util.publish_json(self.mqtt_client, f"{device_topic}/json/meter", j)
 
         if self.sinks:
             readings = {m.name: m.get() for m in self.meters}
@@ -1019,6 +1522,22 @@ class Downsampler:
         return s
 
 
+async def _sleep_with_stop(delay, should_stop):
+    """Leave idle waits promptly so shutdown can disconnect and store state."""
+    if should_stop is None:
+        await asyncio.sleep(delay)
+        return
+
+    deadline = time.monotonic() + delay
+    while not should_stop():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # Preserve the scheduling point even for a zero sampling interval.
+            await asyncio.sleep(0)
+            return
+        await asyncio.sleep(min(remaining, 0.5))
+
+
 async def fetch_loop(fn, period, max_errors, should_stop=None, max_backoff=60):
     """Drive `fn` every `period` seconds, aborting after `max_errors` consecutive failures.
 
@@ -1049,7 +1568,7 @@ async def fetch_loop(fn, period, max_errors, should_stop=None, max_backoff=60):
             # (see #367). Keep full trace for unexpected non-BLE exception types.
             short_types = (TimeoutError, asyncio.TimeoutError, OSError,
                            bleak.exc.BleakError,
-                           bmslib.bt.BleakCharacteristicNotFoundError)
+                           bmslib.ble.bt.BleakCharacteristicNotFoundError)
             if isinstance(e, short_types):
                 logger.error('Error (num %d, max %d) reading BMS: %s',
                              num_errors_row, max_errors, summarize_exc(e))
@@ -1062,5 +1581,5 @@ async def fetch_loop(fn, period, max_errors, should_stop=None, max_backoff=60):
                 logger.warning('too many errors, abort')
                 break
             # clamp the exponent: 1.1 ** 7448 raises OverflowError and kills the loop
-            await asyncio.sleep(min(1.1 ** min(num_errors_row, 100), max_backoff))
-        await asyncio.sleep(period)
+            await _sleep_with_stop(min(1.1 ** min(num_errors_row, 100), max_backoff), should_stop)
+        await _sleep_with_stop(period, should_stop)

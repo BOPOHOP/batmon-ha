@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import List, Callable, Dict, Optional, Tuple
 
 from bmslib.bms import BmsSample, DeviceInfo
-from bmslib.bt import BtBms, enumerate_services
+from bmslib.ble.bt import BtBms, enumerate_services
 from bmslib.models.jk_settings import SETTINGS, decode_settings, encode_setting, format_changes
 from bmslib.util import to_hex_str
 
@@ -138,6 +138,7 @@ class JKBt(BtBms):
     CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
 
     TIMEOUT = 12
+    REARM_TIMEOUT = 3  # wait for 0x02 after re-sending 0x96 on a stalled stream, see fetch()
 
     SOC_NOT_FULL_YET = 99.0  # when the gauge reaches 100% but no OV yet
     TEMPERATURE_STEP = 0.1
@@ -246,6 +247,10 @@ class JKBt(BtBms):
         once in 256. Every field after the splice is then read at the wrong offset,
         e.g. 1,216,000 V and 130 GW published to HA. The layout must be known.
         """
+        from bmslib.models.jk04 import looks_like_jk04_status
+        if looks_like_jk04_status(buf):
+            # an old JK active balancer: its frames never decode as JK02, see models/jk04.py
+            return 'float32 cell voltages, this is a JK04 device, set `type: jk04`'
         if self.is_new_11fw_32s is None:
             return None
         offset = 32 if self.is_new_11fw_32s else 0
@@ -279,8 +284,12 @@ class JKBt(BtBms):
         if resp_type == 0x02:
             why = self._status_frame_implausible(buf)
             if why:
-                self.logger.error("%s implausible status frame, discarding (%s): %s...",
-                                  self.name, why, to_hex_str(buf[:32]))
+                # a JK04 unit streams these every second; say it once, not per frame
+                jk04 = why.startswith('float32 cell voltages')
+                log = self.logger.debug if jk04 and getattr(self, '_jk04_hint_logged', False) else self.logger.error
+                log("%s implausible status frame, discarding (%s): %s...", self.name, why, to_hex_str(buf[:32]))
+                if jk04:
+                    self._jk04_hint_logged = True
                 return
         self._resp_table[resp_type] = buf, time.time()
         self._fetch_futures.set_result(resp_type, buf[:])
@@ -331,7 +340,7 @@ class JKBt(BtBms):
         try:
             await super().connect(timeout=timeout / 2)
         except Exception as e:
-            self.logger.info("%s normal connect failed (%s), connecting with scanner (adapter: %s)", self.name,
+            self.logger.debug("%s normal connect failed (%s), connecting with scanner (adapter: %s)", self.name,
                              str(e) or type(e), self._adapter or 'default')
             await self._connect_with_scanner(timeout=timeout)
 
@@ -365,9 +374,21 @@ class JKBt(BtBms):
         # after these 2 commands the bms will continuously send 0x02-type messages
 
         buf, _ = self._resp_table[0x01]
-        self.num_cells = buf[114]
-        assert 0 < self.num_cells <= 24, "num_cells unexpected %s" % self.num_cells
+        self.num_cells = self._cells_from_settings_checked(buf)
         self.connect_count += 1
+
+    def _cells_from_settings_checked(self, buf) -> int:
+        n = self._num_cells_from_settings(buf)
+        if not 0 < n <= 32 and buf[114] in (0, 1) and 0 < buf[34] <= 24:
+            # JK04 keeps its cell count at byte 34 and the balancer switch at 114 (0 = off)
+            raise ValueError("num_cells unexpected %s; if this is an old JK active balancer (JK-B2A16S, "
+                             "JK-B2A24S, JK-B5A24S), set `type: jk04`" % n)
+        # JK02_32S (e.g. JK-BD6A32S) carries up to 32 cells (#432)
+        assert 0 < n <= 32, "num_cells unexpected %s" % n
+        return n
+
+    def _num_cells_from_settings(self, buf) -> int:
+        return buf[114]
 
     async def disconnect(self):
         try:
@@ -377,7 +398,8 @@ class JKBt(BtBms):
             self.logger.debug('%s stop_notify failed: %s', self.name, e)
         await super().disconnect()
 
-    async def _q(self, cmd, resp):
+    async def _q(self, cmd, resp, timeout=None):
+        timeout = timeout or self.TIMEOUT
         await asyncio.sleep(.1)
         with await self._fetch_futures.acquire_timeout(resp, timeout=self.TIMEOUT / 2):
             frame = _jk_command(cmd, [])
@@ -386,7 +408,7 @@ class JKBt(BtBms):
                 # also when the answer never comes (timeout): the BMS may be busy with it anyway
                 self._settings_query_t = time.monotonic()
             await self.client.write_gatt_char(self.char_handle_write, data=frame)
-            res = await self._fetch_futures.wait_for(resp, self.TIMEOUT)
+            res = await self._fetch_futures.wait_for(resp, timeout)
             if cmd == 0x96:
                 self._settings_query_t = time.monotonic()
             return res
@@ -512,8 +534,21 @@ class JKBt(BtBms):
         """
 
         if wait:
-            with await self._fetch_futures.acquire_timeout(0x02, timeout=self.TIMEOUT / 2):
-                await self._fetch_futures.wait_for(0x02, self.TIMEOUT)
+            try:
+                with await self._fetch_futures.acquire_timeout(0x02, timeout=self.TIMEOUT / 2):
+                    await self._fetch_futures.wait_for(0x02, self.TIMEOUT)
+            except asyncio.TimeoutError:
+                # The 0x02 stream can stop on a live link: a JK-B2A20S20P sw 19.31 stops it
+                # ~18,050 s into every connection and floods 'AT\r\n' instead (#391), as if
+                # re-initialising its BLE module. Try one fresh 0x96 query, unproven to help
+                # there. Its wait is short: 0x96 is answered within ~1 s, and a long one would
+                # stall serial sampling of the other BMSs past expire_after. If it times out,
+                # the sampler's no-data watchdog reconnects as before.
+                if not self.is_connected:
+                    raise
+                self.logger.warning('%s no status frame for %d s, re-sending the 0x96 query',
+                                    self.name, self.TIMEOUT)
+                await self._q(cmd=0x96, resp=0x02, timeout=self.REARM_TIMEOUT)
 
         if 0x01 not in self._resp_table:
             await self._q(cmd=0x96, resp=0x01)  # query settings
@@ -565,7 +600,6 @@ class JKBt(BtBms):
             await self._write(addresses[switch], [0x1 if state else 0x0, 0, 0, 0])
             await asyncio.sleep(.2)  # wait a bit before triggering settings fetch
         self._resp_table.pop(0x01, None)  # invalidate settings frame which stores switch states
-        # await asyncio.sleep(0.2)  # not sure if this is needed
 
     def supports_set_soc(self) -> bool:
         # register 0x6E exists in the JK02_32S protocol only (fw >= 11), see syssi/esphome-jk-bms
@@ -664,40 +698,6 @@ class JKBt(BtBms):
         return dict(resp=self._resp_table, char_w=self.char_handle_write, char_r=self.char_handle_notify)
 
 
-async def main():
-    # _jk_command(0x96)
-
-    # await bmslib.bt.bt_discovery(logger=get_logger())
-    mac_address = 'F21958DF-E949-4D43-B12B-0020365C428A'  # caravan
-    # mac_address = '46A9A7A1-D6C6-59C5-52D0-79EC8C77F4D2'  # bat100ah
-    mac_address = 'BB92A45B-ABA1-2EA8-1BD3-DA140771C79D'  # caravan (intel)
-
-    bms = JKBt(mac_address, name='jk', verbose_log=False)
-    async with bms:
-        while True:
-            s = await bms.fetch(wait=True)
-            # print(s, 'I_bal=', s.balance_current, await bms.fetch_voltages())
-            print(s.switches)
-
-            b = not s.switches.get("charge")
-
-            await bms.set_switch("charge", b)
-
-            s = await bms.fetch()
-            print(s.switches)
-
-            if s.switches.get("charge") != b:
-                print('error', s)
-
-            # new_state = not s.switches['charge']
-            # await bms.set_switch('charge', new_state)
-            # await self._q(cmd=0x96, resp= 0x01)
-            # print('set charge', new_state)
-            # await asyncio.sleep(4)
-            # s = await bms.fetch(wait=True)
-            # print(s)
-
-
 class JKBt_24s(JKBt):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -709,7 +709,3 @@ class JKBt_32s(JKBt):
         super().__init__(*args, **kwargs)
         self.is_new_11fw_32s = True
         self.settings_protocol_confirmed = True  # the user forced the 32s type
-
-
-if __name__ == '__main__':
-    asyncio.run(main())

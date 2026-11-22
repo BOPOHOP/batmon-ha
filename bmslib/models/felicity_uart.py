@@ -16,7 +16,7 @@ Framing (the one thing that is not ordinary Modbus):
 
 The two bytes after the function code are a 16-bit REGISTER count, not the 8-bit
 byte count of standard Modbus, so the frame is `4 + 2*count + 2` bytes long. Every
-off-the-shelf Modbus client -- and `bmslib.modbus_rtu.extract_read_frame`, which the
+off-the-shelf Modbus client -- and `bmslib.uart.modbus_rtu.extract_read_frame`, which the
 other wired Modbus drivers use -- rejects such a frame. Hence the private
 `extract_frame` below; the shared helper is left exactly as the other drivers found
 it. CRC-16/Modbus, 9600 8N1, reply 60-80 ms after the request.
@@ -102,21 +102,28 @@ device per pack on the same adapter. Default address 1. 9600 8N1.
 
 The FLB48314TG1 has no DIP switches: the packs discover each other and assign
 themselves consecutive addresses, which is why the upstream daemon enumerates
-the bus instead of being told the numbers (Krzysztof Hajdamowicz, #415). The
-protocol carries no serial number or any other pack identity, so if that
-assignment ever moves, nothing on the wire can tell -- an `alias` (and the
-energy meters keyed to it) would silently follow a different pack. Other models
-in the family may well have switches; either way, start at 1 and add one entry
-per pack until one stops answering.
+the bus instead of being told the numbers (Krzysztof Hajdamowicz, #415). He
+reports the assignment is stable across a power cycle and across adding or
+removing a pack -- a pack joining a running bus takes the next free address --
+so configured numbers are a workable model here and we do not enumerate. Two
+caveats. The numbering does not follow the wiring order (on his stack the
+leftmost pack holds address 2), so a pack has to be identified by its readings,
+not its position. And the protocol carries no serial number or any other pack
+identity, so should an assignment ever move, nothing on the wire can tell -- an
+`alias` (and the energy meters keyed to it) would silently follow a different
+pack. Address 0 is dead on his hardware, which is why we refuse it rather than
+probing it as upstream's docs/protocol.md 6 does. Other models in the family
+may well have switches; either way, start at 1 and add one entry per pack until
+one stops answering.
 Untested on hardware.
 """
 import math
 import time
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 from bmslib.bms import BmsSample, DeviceInfo
-from bmslib.bt import BtBms
-from bmslib.modbus_rtu import build_read, check_crc, ModbusError, u16_be, u32_be, FC_READ_HOLDING
+from bmslib.uart.wired import WiredBms, bus_locked
+from bmslib.uart.modbus_rtu import build_read, check_crc, ModbusError, u16_be, u32_be, FC_READ_HOLDING
 
 REG_VERSION = 0x01      # 1, read 6: protocol type/version, fw u32, hw u32
 REG_CELLS = 0x10        # 16, read 21: cell count + 20 cell voltages
@@ -346,7 +353,7 @@ def decode_version_block(data: bytes) -> dict:
                 sw_version=ver(4), hw_version=ver(8))
 
 
-class FelicityUart(BtBms):
+class FelicityUart(WiredBms):
     BAUDRATE = 9600
     SERIAL_KWARGS = dict(eol=None, timeout=1)
     TIMEOUT = 6
@@ -358,9 +365,6 @@ class FelicityUart(BtBms):
         if not 1 <= self.slave <= 247:
             raise ValueError("felicity address must be 1..247, got %r" % (spec,))
         super().__init__(address, **kwargs)
-        self._buffer = bytearray()
-        self._last_cells: List[int] = []
-        self._last_temps: List[float] = []
         self._limits: Optional[dict] = None
         self._limits_t = 0.0
         self._expect: Optional[int] = None
@@ -393,21 +397,8 @@ class FelicityUart(BtBms):
             _slave, _fc, payload = res
             self._resolve(payload)
 
-    async def connect(self, timeout=10, **kwargs):
-        await self.client.connect(timeout=timeout)
-        self._buffer.clear()
-        from bmslib.wired import SerialCharStub
-        char = SerialCharStub("felicity-uart-%d" % self.slave, "notify")
-        await self.client.start_notify(char, self._notification_handler)
-        self.UUID_RX = char
-        self.UUID_TX = char
-
-    async def disconnect(self):
-        try:
-            await self.client.stop_notify(self.UUID_RX)
-        except Exception:
-            pass
-        await super().disconnect()
+    def _char_name(self) -> str:
+        return "felicity-uart-%d" % self.slave
 
     async def _read(self, reg: int, count: int) -> bytes:
         req = build_read(self.slave, reg, count, FC_READ_HOLDING)
@@ -431,13 +422,7 @@ class FelicityUart(BtBms):
                 raise ValueError(f"felicity reg {reg}: expected {count * 2} bytes, got {len(res)}")
             return res
 
-        # RS485 is half duplex and several packs share the bus: hold the port's
-        # lock for the whole request/response round trip.
-        lock = getattr(self.client, 'bus_lock', None)
-        if lock is None:
-            return await exchange()
-        async with lock():
-            return await exchange()
+        return await bus_locked(self.client, exchange)
 
     async def _fetch_limits(self) -> Optional[dict]:
         """Limits and status bits, one read per LIMITS_PERIOD at most.
@@ -477,16 +462,6 @@ class FelicityUart(BtBms):
             # no alarm registers are read; see the note above decode_version_block
             problem=None,
         )
-
-    async def fetch_voltages(self) -> List[int]:
-        if not self._last_cells:
-            await self.fetch()
-        return self._last_cells
-
-    async def fetch_temperatures(self) -> List[float]:
-        if not self._last_temps:
-            await self.fetch()
-        return self._last_temps
 
     async def fetch_device_info(self) -> DeviceInfo:
         v = decode_version_block(await self._read(REG_VERSION, 6))

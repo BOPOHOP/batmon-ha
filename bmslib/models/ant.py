@@ -2,6 +2,7 @@
 ANT BMS
 
 https://github.com/syssi/esphome-ant-bms/blob/main/components/ant_bms_ble/ant_bms_ble.cpp
+https://github.com/yosle/ant-bms-ble/blob/main/PROTOCOL.md
 https://github.com/juamiso/ANT_BMS
 https://github.com/Sgw32/BMSCtl
 
@@ -23,13 +24,10 @@ import asyncio
 import enum
 import math
 
-import crcmod as crcmod
-
 from bmslib.bms import BmsSample, DeviceInfo
-from bmslib.bt import BtBms
+from bmslib.ble.bt import BtBms
+from bmslib.uart.modbus_rtu import crc16_modbus
 from bmslib.util import to_hex_str
-
-crc16_modbus = crcmod.mkCrcFun(0x18005, rev=True, initCrc=0xFFFF, xorOut=0x0000)
 
 
 def calc_crc16(data: bytes):
@@ -39,8 +37,54 @@ def calc_crc16(data: bytes):
 
 class AntCommandFuncs(enum.Enum):
     Status = 0x01
-    DeviceInfo = 0x02
+    DeviceInfo = 0x02  # also reads a settings register (len = its size), answered with 0x12
+    WriteSetting = 0x22  # answered with 0x42 echoing the value
     WriteRegister = 0x51
+
+
+# Settings registers of the 7E A1 protocol, u16 unless listed in ANT_SETTING_U32
+# (syssi/esphome-ant-bms issue #18 and components/ant_bms_ble/ant_bms_ble.cpp).
+ANT_SETTINGS = dict(
+    cell_ovp=0x0000,  # mV
+    cell_ovp_recovery=0x0002,
+    cell_uvp=0x000C,
+    cell_uvp_recovery=0x000E,
+    cell_uvp_l2=0x0010,
+    cell_uvp_l2_recovery=0x0012,
+    pack_uvp=0x0014,  # 0.1 V
+    pack_uvp_recovery=0x0016,
+    cell_uv_warning=0x0028,
+    soc_low_warning_1=0x0084,
+    soc_low_warning_2=0x0086,
+    shutdown_voltage=0x009E,  # mV
+    nominal_capacity=0x00A2,
+    remaining_capacity=0x00A6,
+    cycle_capacity=0x00AA,
+    soc_method=0x00C4,
+)
+ANT_SETTING_U32 = (0x00A2, 0x00A6, 0x00AA)
+# 0x51 command registers (syssi components/ant_bms_ble/button): restart 0x0009, save customer data 0x002C
+
+
+def _ant_setting_size(addr: int) -> int:
+    return 4 if addr in ANT_SETTING_U32 else 2
+
+
+def _ant_write_setting_frame(addr: int, value: int) -> bytes:
+    """7E A1 22 <addr LE> <len> <value LE> <crc16> AA 55, as the ANT app sends it."""
+    n = _ant_setting_size(addr)
+    frame = bytes([0x7e, 0xa1, AntCommandFuncs.WriteSetting.value, addr & 0xff, (addr >> 8) & 0xff, n]) \
+        + int(value).to_bytes(n, 'little', signed=value < 0)
+    return frame + bytes(calc_crc16(frame[1:]) + [0xaa, 0x55])
+
+
+def _ant_setting_value(buf: bytes, addr: int) -> int:
+    """The value of a 0x12 (read) or 0x42 (write) reply for addr; ValueError if it is not one."""
+    n = _ant_setting_size(addr)
+    if len(buf) < 6 + n or buf[2] not in (0x12, 0x42) or int.from_bytes(buf[3:5], 'little') != addr \
+            or buf[5] != n:
+        raise ValueError('not a reply for setting 0x%04X: %s' % (addr, to_hex_str(bytes(buf))))
+    return int.from_bytes(buf[6:6 + n], 'little')
 
 
 def _ant_command(func: AntCommandFuncs, addr, value):
@@ -55,6 +99,13 @@ def _ant_command(func: AntCommandFuncs, addr, value):
     crc = calc_crc16(frame[1:])
     frame += bytes(crc + [0xaa, 0x55])
     return frame
+
+
+def _ant_auth_frame(password: bytes = b'123456789abc') -> bytes:
+    """Authenticate (func 0x23, register 0x016A) with the default password, sent before a register write
+    (as syssi/esphome-ant-bms does)."""
+    frame = bytes([0x7e, 0xa1, 0x23, 0x6a, 0x01, len(password)]) + password
+    return frame + bytes(calc_crc16(frame[1:]) + [0xaa, 0x55])
 
 
 class AntBt(BtBms):
@@ -72,41 +123,56 @@ class AntBt(BtBms):
         self._last_response = None
         self._voltages = []
         self.char = None
+        # keeps a status request from landing between the auth frame and its register write
+        # (MQTT switch commands run in another task than the sampler)
+        self._write_lock = asyncio.Lock()
 
     def _notification_handler(self, sender, data: bytes):
 
         # MAX_RESPONSE_SIZE = 152
 
-        # print("bms msg {0}: {1} {2}".format(sender, to_hex_str(data), data))
-
         # self.logger.info('bms msg %d %r', len(data), data)
 
         if data.startswith(b'\x7E\xA1'):
             self._buffer.clear()
+        elif not self._buffer.startswith(b'\x7E\xA1'):
+            # tail of a frame we already consumed (e.g. the "extra section" some
+            # firmware appends after the payload CRC) or junk: wait for a header
+            self._buffer.clear()
+            return
 
         self._buffer += data
 
-        if self._buffer.endswith(b'\x55'):
-            buf = self._buffer
-            func = buf[2]
-            data_len = buf[5]
-            frame_len = 6 + data_len + 4
+        # Complete once header + payload + CRC are in. Don't key on a trailing
+        # 0x55: a fragment can end in 0x55 mid-frame (dropped the whole frame),
+        # and long responses may carry an extra section between the CRC and
+        # AA 55, so the frame tail isn't at 10 + len either.
+        # https://github.com/yosle/ant-bms-ble/blob/main/PROTOCOL.md (#431)
+        buf = self._buffer
+        if len(buf) < 6:
+            return
+        func = buf[2]
+        data_len = buf[5]
+        frame_len = 6 + data_len + 4
+        if len(buf) < frame_len - 2:
+            return
 
-            if len(buf) < frame_len:
-                self.logger.warning('Unexpected size: header says %d, got %d bytes (%r)', frame_len, len(buf), buf)
-                buf.clear()
-                return
+        crc = calc_crc16(buf[1:1 + frame_len - 5])
+        crc_exp = list(buf[frame_len - 4:frame_len - 2])
 
-            crc = calc_crc16(buf[1:1 + frame_len - 5])
-            crc_exp = list(buf[frame_len - 4:frame_len - 2])
+        self._last_response = buf[:]
+        # the next frame can start in the same notification, after this one's tail
+        # (ant24 sent its 0x42 write reply's first two bytes after the 0x43 auth reply)
+        nxt = buf.find(b'\x7E\xA1', frame_len - 2)
+        rest = bytes(buf[nxt:]) if nxt >= 0 else b''
+        self._buffer.clear()
 
-            self._last_response = buf[:]
-            self._buffer.clear()
-
-            if crc != crc_exp:
-                self.logger.warning('CRC16 error: %s != %s (expected)', crc, crc_exp)
-            else:
-                self._fetch_futures.set_result(func, self._last_response)
+        if crc != crc_exp:
+            self.logger.warning('CRC16 error: %s != %s (expected)', crc, crc_exp)
+        else:
+            self._fetch_futures.set_result(func, self._last_response)
+        if rest:
+            self._notification_handler(sender, rest)
 
     async def connect(self, timeout=20, **kwargs):
         # await super().connect(**kwargs)
@@ -114,7 +180,7 @@ class AntBt(BtBms):
             await super().connect(timeout=timeout)
         except Exception as e:
             from bmslib.util import summarize_exc
-            self.logger.info("%s normal connect failed (%s), connecting with scanner",
+            self.logger.debug("%s normal connect failed (%s), connecting with scanner",
                              self.name, summarize_exc(e))
             await self._connect_with_scanner(timeout=timeout)
 
@@ -134,14 +200,14 @@ class AntBt(BtBms):
 
     async def _q(self, cmd: AntCommandFuncs, addr, val, resp_code):
         with await self._fetch_futures.acquire_timeout(resp_code, timeout=self.TIMEOUT/2):
-            # print('writing', _ant_command(cmd, addr, val))
             # Force ATT_WRITE_CMD (no response). The char advertises both
             # write and write-without-response. Default write-with-response
             # triggers an auth check at ATT layer; via an ESPHome BT proxy
             # the bond is non-trivial and we hit "Insufficient authorization
             # (8)" before any data flows. WoR is fine because the BMS
             # replies via notify on ffe1, not via the write-response.
-            await self.client.write_gatt_char(self.char, data=_ant_command(cmd, addr, val), response=False)
+            async with self._write_lock:
+                await self.client.write_gatt_char(self.char, data=_ant_command(cmd, addr, val), response=False)
             return await self._fetch_futures.wait_for(resp_code, self.TIMEOUT)
 
     async def fetch_device_info(self) -> DeviceInfo:
@@ -179,11 +245,12 @@ class AntBt(BtBms):
         self._voltages = [u16(i * 2 + offset) for i in range(num_cell)]
         offset += num_cell * 2
 
-        temperatures = [u16(i * 2 + offset) for i in range(num_temp)]
-        temperatures = [t if t != 65496 else math.nan for t in temperatures]
+        # temperatures are int16 (spec #431); -40 means no sensor
+        temperatures = [i16(i * 2 + offset) for i in range(num_temp)]
+        temperatures = [t if t != -40 else math.nan for t in temperatures]
         offset += num_temp * 2
 
-        mos_temp = u16(offset)
+        mos_temp = i16(offset)
         offset += 2
 
         # balancer_temp = u16(offset)
@@ -263,33 +330,40 @@ class AntBt(BtBms):
         register_onoff = dict(charge=[0x0006, 0x0004], discharge=[0x0003, 0x0001], balance=[0x000D, 0x000E],
                               buzzer=[0x001E, 0x001F])
         addr = register_onoff[switch][0 if state else 1]
-        await self.client.write_gatt_char(self.char, data=_ant_command(AntCommandFuncs.WriteRegister, addr, 0), response=False)
+        # without the auth frame ant24 (sw 20PHUB00-211026A) took a charge-off but reverted it within seconds
+        async with self._write_lock:
+            await self.client.write_gatt_char(self.char, data=_ant_auth_frame(), response=False)
+            await self.client.write_gatt_char(self.char, data=_ant_command(AntCommandFuncs.WriteRegister, addr, 0),
+                                              response=False)
+
+    async def command(self, addr: int):
+        """A 0x51 command register (see ANT_SETTING_U32 note) after the auth frame; the 0x61 reply, or None if none came."""
+        with await self._fetch_futures.acquire_timeout(0x61, timeout=self.TIMEOUT / 2):
+            async with self._write_lock:
+                await self.client.write_gatt_char(self.char, data=_ant_auth_frame(), response=False)
+                await self.client.write_gatt_char(self.char, data=_ant_command(AntCommandFuncs.WriteRegister, addr, 0),
+                                                  response=False)
+            try:
+                return to_hex_str(bytes(await self._fetch_futures.wait_for(0x61, self.TIMEOUT)))
+            except asyncio.TimeoutError:
+                return None
+
+    async def read_setting(self, addr: int) -> int:
+        """A settings register (ANT_SETTINGS), raw."""
+        buf = await self._q(AntCommandFuncs.DeviceInfo, addr, _ant_setting_size(addr), resp_code=0x12)
+        return _ant_setting_value(buf, addr)
+
+    async def write_setting(self, addr: int, value: int) -> int:
+        """Write a settings register (raw) after the auth frame; returns the value
+        the BMS echoes. The reply's trailing error code reads 0x0A whether or not
+        the write took (issue #18), so read it back to check."""
+        with await self._fetch_futures.acquire_timeout(0x42, timeout=self.TIMEOUT / 2):
+            async with self._write_lock:
+                await self.client.write_gatt_char(self.char, data=_ant_auth_frame(), response=False)
+                await self.client.write_gatt_char(self.char, data=_ant_write_setting_frame(addr, value),
+                                                  response=False)
+            buf = await self._fetch_futures.wait_for(0x42, self.TIMEOUT)
+        return _ant_setting_value(buf, addr)
 
     def debug_data(self):
         return self._last_response
-
-
-async def main():
-    # mac_address = '9AA68C04-9C48-4FAD-7798-13ABB4878996'
-    mac_address = '08E27970-3DA3-65C0-05E4-B1A8482449C5'
-
-    # print(to_hex_str(_ant_command(AntCommandFuncs.DeviceInfo, 0x026c, 0x20)))
-
-    bms = AntBt(mac_address, name='ant')
-
-    await bms.connect()
-    print('device info', await bms.fetch_device_info())
-
-    sample = await bms.fetch()
-    print(sample)
-
-    voltages = await bms.fetch_voltages()
-    print('voltage', voltages)
-
-    # sample = await bms.fetch()
-    # print(sample)
-    await bms.disconnect()
-
-
-if __name__ == '__main__':
-    asyncio.run(main())

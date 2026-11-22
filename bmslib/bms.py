@@ -28,18 +28,12 @@ class DeviceInfo:
         return s + ')'
 
 
-class PowerMonitorSample:
-    # Todo this is a draft
-    def __init__(self, voltage, current, power=math.nan, total_energy=math.nan):
-        pass
-
-
 def derive_charge_fields(soc, charge, capacity, soh, aged_capacity):
     """What BmsSample derives from the charge fields a driver reported ->
     (soc, capacity, soh, aged_capacity). A function of its own because the
     Qmax/SoH estimator's saved state depends on it (its stop rule reads the
-    SoC and both capacities): bmslib/qmax.py fingerprints this code with its
-    own."""
+    SoC and both capacities): a change here that alters its output must bump
+    STATE_VERSION in bmslib/estimators/qmax.py."""
     # infer soc from capacity if soc is nan or type(soc)==int (for higher precision)
     if capacity > 0 and (math.isnan(soc) or (isinstance(soc, int) and charge > 0)):
         soc = round(charge / capacity * 100, 2)

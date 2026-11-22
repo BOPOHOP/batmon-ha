@@ -36,7 +36,8 @@ capacity (braunpwr_uart, renogy_uart, JK through the aiobmsble driver) and that 
 nameplate. Without a capacity from the BMS there is no such check. The `Qmax (est.)` sensor carries attributes: how many segments the value is
 the median of, when the newest one ended, which cell limits, the spread between cells, the smallest SoC swing, the
 current offset the drift budget assumed and the drift that offset would cause (`offset_assumed_a`, `offset_drift_pct`;
-not an error bound, see below), the capacity used, what the newest segment ran between (`anchors`, e.g. `ocv->top`: a
+not an error bound, see below), the offset measured between full charges and removed from the newest segment
+(`offset_fitted_a`, from `offset_fit_cycles` cycles; empty before there are 5 or when the fit is not used), the capacity used, what the newest segment ran between (`anchors`, e.g. `ocv->top`: a
 rest near empty, then a charge end) and how many of the counted segments used a top anchor (`top_anchored`).
 
 ### How it relates to TI Impedance Track
@@ -50,7 +51,7 @@ bat-impedance project (WHITEPAPER §2.1, §6, §8), which this is a port of.
 
 ## What counts
 
-A **rest** is at least 90 minutes with the current below min(1.5 A, capacity/100).
+A **rest** is at least 90 minutes with the current below min(1.5 A, capacity/100); 60 minutes when every cell ends it below the plateau (under about 3.26 V), where a fleet replay found 60 minutes enough (`bat-impedance/report/rest_duration_bottom.md`).
 1.5 A is what the OCV curve was measured with, on a 280 Ah pack. At capacity/100 an LFP cell sits within about 6 mV
 of its OCV. The C/20 usually quoted for TI gauges would leave ~28 mV, 5 % of SoC at the steepest part the gates accept.
 Per cell, the relaxed voltage is extrapolated from the rest with an exponential fit when that fit is trustworthy (it saw
@@ -84,6 +85,23 @@ gates would let through spans 48 hours with 0.72 A read during the rests: drift 
 This is a budget, not a bound on the error. An offset larger than the assumed one that shows only under load (a zero
 point that moves with the current) passes unseen, and so does a gain error (below). A 3 A offset under load during a
 6-hour discharge, with the rests reading 0 A, gave a Qmax 21 % low while the drift at the assumed 0.3 A was 3.4 %.
+
+**Offset measured between full charges.** Between two consecutive charge ends (top anchors) the cells gained nothing,
+so the charge counted between them is what the current reading added. A pair counts when it lies 6 hours to 7 days
+apart, at least 10 % of the capacity came out in between, the samples cover 95 % of the time with no gap, and no restart
+is still being checked. From 5 such cycles on, the offset is fitted against their time (the last 20 within 60 days),
+and that offset × a new segment's duration is removed from its counted charge. The fit is used only when it is more
+than two standard errors from 0 A and the time explains the cycles better than the charge that came out does: a gain
+that differs between charge and discharge adds in proportion to the charge, and removing it × the time made
+discharge segments 5 % worse in a test. An offset that shows only under load is a time average in the fit; at a steady
+load current the charge out explains it as well, and the fit is not used. The drift budget then assumes 0.3 A, twice
+the fit's standard error, or the part of a rest reading the fitted offset does not explain, whichever is most (the
+part it explains was removed with it; a rest reading 0 A adds nothing; a reading of the other sign counts twice, up
+to the fit's size, since the offset may have changed), against the smaller of the raw and the corrected charge. In the
+fleet telemetry, JK packs that read 0 A at rest carried 0.18–0.49 A this way, either sign. Uncorrected, it read charge
+segments high and discharge segments low: 0.924 against 0.864 of nameplate on a 304 Ah pack with 0.49 A, 0.896
+against 0.904 with it removed (bat-impedance report, "Qmax direction bias"). A load the BMS measures is counted out
+like any other and does not enter the fit.
 
 What the assumption costs: a segment of one day needs at least 144 Ah of charge, so a 100 Ah pack can never pass a
 segment longer than about 17 hours, and the rest at its far end counts into that. 88 Ah out of a 100 Ah pack between
@@ -146,10 +164,14 @@ that moment as an anchor at which every cell is at SoC 100 %. A charge ends one 
 * **Cut-off.** After a bulk phase, the current drops in one sample from above the tail to about zero (at most the rest
   threshold of charge, or a load of up to C/20) after the highest cell peaked at 3550 mV or more: a BMS's
   cell-overvoltage cut, or a charger that terminates. The cut must come from at most C/4, and a cell reading taken
-  1–2 minutes later must show every cell still at 3400 mV or more. A cut at a voltage short of full (a temperature
-  or current protection at 3.38 V) is not an end.
+  1–2 minutes later must still show the pack full (below). A cut at a voltage short of full (a temperature or
+  current protection at 3.38 V) is not an end.
 
-Either way **every cell** must stand at 3400 mV or more, because the anchor gives every cell 100 %, and the cells must
+Either way the pack must read full: **every cell** at 3400 mV or more, or **the highest cell** at 3450 mV or more
+with the median cell at 3350 mV or more (a cell whose resistance rose reads high under charge long before full). The
+anchor gives every cell 100 %. On a pack that is not balanced at the top the charger stops on its highest cell and the
+others never reach 3400 mV, so there the end of the charge is taken as full: Qmax and SoH then show what the pack
+delivers from its highest cell full to its lowest empty, less than its cells hold by the imbalance. The cells must
 be at **15 °C or more**, by a temperature probe or `pack_temp_estimator`. The MOSFET temperature alone does not count
 here: during and right after a charge it runs warm from the current. The evidence is in
 `bat-impedance/top_floor_stat.py`. It looks at the maintainer's van pack (280 Ah, two cells logged, 11 charges to a top
@@ -352,16 +374,7 @@ goes out, every segment in it is checked again: measured against the present opt
 and with the cell count of the newest segment, so segments of a pack with another number of cells are left out too. A
 new pack with the same nameplate and cell count is not recognised; delete `qmax_<name>.json` when replacing one.
 
-Saved state is also discarded when the code that computed it changed: the bytecode of any function or method in
-`bmslib/qmax.py` or `bmslib/estimator_common.py`, a default argument, what a function closes over (a factory's or a
-decorator's argument), an attribute set on a function, a module-level or class-level constant, list or dict (the OCV
-table, every gate), the built-in curve as built (its data, smoothing and slope gate, and the tables made from them),
-how a BMS sample's SoC and capacities are derived (`derive_charge_fields` in `bmslib/bms.py`, which the restart rules
-read), or the Python version. What the sampler hands the estimator is decided in `qmax.py` (`add_sample`,
-`best_temperature`), so it counts too; the rest of `bms.py` and `sampling.py` does not, or every unrelated change there
-would discard months of segments. Anything the fingerprint cannot describe (a class nested more than three deep, an
-object that does not say what configures it) makes it unknown, and unknown never matches. Comments, docstrings, blank lines and where code sits in the file do not count, so an
-update that only touches those keeps months of segments.
+Saved state is also discarded when an add-on update changes what it means (the curve, a gate, how a sample's SoC and capacities are derived): such an update bumps the state version, and the log says so.
 
 ## Cost
 
