@@ -92,7 +92,7 @@ These are implemented directly under `bmslib/models/`. Each decoder bypasses the
 
 **JK04 (`models/jk04.py`, `type: jk04`).** Balancer-only units, no MOSFETs and no shunt, model name without the `P` suffix: JK-B2A16S hw 3.0 sw 3.3.0 ([syssi discussion #48](https://github.com/syssi/esphome-jk-bms/discussions/48)), JK-B2A24S hw 3.0 sw 3.2.3 (mpp-solar `jk04` tests), JK-B5A24S hw 8.X sw 8.0.3M ([syssi #213](https://github.com/syssi/esphome-jk-bms/issues/213)). Same transport, commands (`0x97`, `0x96`), 300 B framing and device-info layout as JK02; every value in the 0x01/0x02 frames is a little-endian float32. Cell info: 24 cell voltages from byte 6, 25 cell (wire) resistances from 102, average/delta cell voltage at 202/206, highest/lowest cell index (0-based) at 218/219, balancer state at 220 (0 idle, 1 charging, 2 discharging balancer), signed balancing current at 222, uptime u32 at 286. Settings: cell count at 34 (byte 114 is the balancer switch, so the JK02 cell count reads 0/1), power-off voltage 38, ADC Vref 74, balancing start voltage 98, trigger delta 106, max balance current 110, balancer switch 114. Writes: balancer `0x6C` (1 B), cell count `0x1C` (2 B), float32 registers `0x20`, `0x44`, `0x58`, `0x64`, `0x68`; batmon only writes `0x6C`. batmon publishes the cell voltages, pack voltage (their sum), balancing current, uptime and the `balance` switch; current, SoC and temperatures are not on the wire. Unknown: bytes 214 (0xFFFF for 16 cells, 0xFFFFFF for 24), 233, 294 (float32, not a temperature in the fixtures), settings 102 (3.4 on both known units). `type: jk` rejects a cell-info frame whose voltage slots all hold float32s between 0.5 and 5 V with a hint to set `jk04`: in a JK02 frame those top bytes (0x3F/0x40) would be the high byte of an odd cell's mV, i.e. > 16 V. Detection from the device info is not reliable (hw/sw 8.x exists in both families). Untested on hardware; fixtures and their provenance in `bmslib/test/data/SOURCES.md`.
 
-**Fields decoded by batmon.** `voltage`, `current`, `soc`, `total_charge_throughput`, `capacity` (from settings frame), `charge`, `soh` (32S only), `aged_capacity` (32S only), `temperatures` (2 or 4 probes), `mos_temperature`, `balance_current`, `num_cycles`, `switches.{charge,discharge,balance,float_charge?}`, `uptime`, plus per-cell mV. Note #365: `capacity` is sourced from the settings frame; the cell-info frame value at 146+offset is BMS-aged and diverges on 11.x firmware.
+**Fields decoded by batmon.** `voltage`, `current`, `soc`, `total_charge_throughput`, `capacity` (from settings frame), `charge`, `soh` (32S only), `aged_capacity` (32S only), `temperatures` (T1, T2; on the 32S layout T3..T5 at 254/256/258 while flagged in byte 294 bits 3..5), `mos_temperature`, `balance_current`, `num_cycles`, `switches.{charge,discharge,balance,float_charge?}`, `uptime`, plus per-cell mV. Note #365: `capacity` is sourced from the settings frame; the cell-info frame value at 146+offset is BMS-aged and diverges on 11.x firmware.
 
 **Known on the wire but NOT decoded by batmon.** Per-cell internal resistance (one u16 per cell), per-cell ΔV / min-max indices, full alarm bitfield (OV/UV/OT/UT/OC/short/MOS-OT — bytes 166–167 area), individual charge-FET and discharge-FET state bytes (only the summary `switches` are populated), RTC / production date, full settings block (cell OV/UV thresholds, balance start V & Δ, OCP/SCP/OTP setpoints, capacity calibration) from the settings frame, balancing direction, and the "average cell V" derived field.
 
@@ -185,7 +185,9 @@ These are implemented directly under `bmslib/models/`. Each decoder bypasses the
 
 **Fields decoded by batmon.** `voltage`, `current`, `soc`, `charge`, `num_cycles`, `temperatures`, `switches.{charge,discharge}` (from `mos_byte`).
 
-**Known on the wire but NOT decoded by batmon.** SOH (offset 86 in the 0x0000 block, mirrors aiobmsble's `battery_level + 2`), MOS temperature (separate register block `@0x003E`), 64-bit problem_code bitfield (offset 116, aiobmsble decodes as `% 2**64`), balancer state bitmask (offset 104), delta_voltage / min-max cell V (offset 112), individual `chrg_mosfet` and `dischrg_mosfet` register bits (offsets 106 / 108 — batmon collapses to its own `mos_byte` heuristic), hardware/firmware version strings, serial, model string, production date (the register block at `@0x00A9 count=32`). Per-cell voltages are emitted as raw mV in the same block but the `fetch_voltages` path is `NotImplementedError` — voltages are entirely lost on Daly2 today.
+**No SOH register** in the 0x0000 block: offset 86 (register 0x2B) is the highest cell voltage in mV (vendor app; fixture `AIOBMSBLE_4S` reads 4157). Full register maps: [DALY_PROTOCOL.md](DALY_PROTOCOL.md).
+
+**Known on the wire but NOT decoded by batmon.** MOS temperature (separate register block `@0x003E`), 64-bit problem_code bitfield (offset 116, aiobmsble decodes as `% 2**64`), balancer state bitmask (offset 104), delta_voltage / min-max cell V (offset 112), individual `chrg_mosfet` and `dischrg_mosfet` register bits (offsets 106 / 108 — batmon collapses to its own `mos_byte` heuristic), hardware/firmware version strings, serial, model string, production date (the register block at `@0x00A9 count=32`). Per-cell voltages are emitted as raw mV in the same block but the `fetch_voltages` path is `NotImplementedError` — voltages are entirely lost on Daly2 today.
 
 **Vendor field set.** ~60 registers: pack V, signed I, SOC, SOH, remaining/total Ah, cycle count, up to 48 cells, up to 8 temps + MOS temp, problem bitfield, FET states, balancer state, hardware + firmware + production-date + serial strings.
 
@@ -226,6 +228,24 @@ untested there.
 
 Both times the first status poll after the charge-on write went unanswered (one timeout, then normal samples; the first
 run also dropped the link once).
+
+**Settings: write, save, reset (2026-11-23, ant24: ANT-20PHB0TB120A, sw `20PHUB00-211026A`, via ESPHome proxy).**
+The vendor app (ANT BMS V2 3.5.1, a uni-app; logic in `assets/apps/__UNI__BD778C4/www/app-service.js`) builds
+frames from protocol definitions it downloads: POST `https://api.antbms.com/admin-api/business/protocol/getFormatProtocol`
+(empty body, no login) lists them, e.g. `mqtt_new` at `https://cert.antbms.com/dtu-v2/static/mqtt_new/<md5>.json`.
+Each command there has a `hex` template (`func addr-lo addr-hi len`) and a permission `level`.
+- Settings write: func `0x22` with addr, len, value LE; reply `0x42` echoes it. The setting lives in RAM.
+- Save to flash: `0x51` at `0x0007` (`saveAppParamters`, level 3). Reset: `0x51` at `0x0009` (`resetBms`, level 3),
+  reloads flash, so an unsaved write is lost.
+- A `0x51` command is answered with `0x61`, byte 6: 1 done, 2 failed, 3 permission denied, 4 address out of range.
+- Password checks (func `0x23`): `0x0162` level 4, `0x016A` level 5 (the `123456789abc` frame above), `0x0176` level 9
+  (root; the app gets its value from ANT's server).
+- `0x00A2` is `packPhysicsAhL`, the physical capacity (u32, µAh, write level 3). The status frame's capacity follows it
+  after a save (a write alone left it at the old value).
+- Tested: 245 Ah written and saved with `0x0007` survived `0x0009`; `0x002C` (`saveUserData`, level 9, syssi's
+  "save customer data") answered 3 (permission denied), and that write was gone after the next reset.
+- Every request and reply the app knows, with addresses, scaling and levels, and the 0x11 status layout:
+  [ANT_PROTOCOL.md](ANT_PROTOCOL.md) (generated by `tools/ant_protocol.py`).
 
 **Fields decoded by batmon.** `voltage`, `current`, `charge`, `capacity`, `total_charge_throughput`, `soc`, `soh`, `temperatures` (6 probes, NaN sentinel 65496), `mos_temperature`, `switches.{charge,discharge}`, plus per-cell mV (up to 32). Device info exposes hardware + firmware strings (with UTF-8 `errors='replace'` for buggy firmware byte streams).
 
@@ -520,7 +540,7 @@ bonded still failed at service discovery until HA's Bluetooth integration was di
 
 **Fields decoded by aiobmsble (forwarded by wrap).** `voltage`, `current` (÷100, signed), `charge` ← `cycle_charge`, `capacity` ← `design_capacity`, `num_cycles`, `soc` (derived in `basebms._add_missing_values` from `cycle_charge/design_capacity`), `temperatures[0]`, per-cell mV.
 
-**Decoded by plugin but DROPPED by wrap.** `chrg_mosfet`, `dischrg_mosfet`, **`heater`** (self-heating element — marquee Renogy feature!), `problem_code` (14-byte alarm bitfield), `temp_values[1..n]` (multi-probe), `cell_count`, `temp_sensors`. No `battery_health` / `power` / `runtime` / `delta_voltage` / `balancer` emitted, so those are NaN regardless.
+**Decoded by plugin, mapped by wrap.** `chrg_mosfet`/`dischrg_mosfet` (switches), `problem_code` and every probe in `temp_values` reach batmon; `heater` (self-heating element) is still dropped. No `battery_health` / `delta_voltage` / `balancer` emitted; `power` and `runtime` are derived from voltage, current and charge. App-side register map and differences: [RENOGY_PROTOCOL.md](RENOGY_PROTOCOL.md).
 
 **Links.**
 - [aiobmsble — renogy_bms.py](https://github.com/patman15/aiobmsble/blob/main/aiobmsble/bms/renogy_bms.py)

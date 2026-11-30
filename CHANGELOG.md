@@ -1,12 +1,22 @@
 ## [unreleased]
 
+* ANT: the balancer settings (start voltage, start/stop spread, limit voltage, balance currents) appear as diagnostic sensors, read once per connection.
+* Fix: sensors from a BMS's device info went out once, before Home Assistant had created them, and stayed unavailable.
+* Fix: InfluxDB got the names, units and icons of a BMS's extra sensors (JBD, JBD HV, ANT) as fields on every sample.
+* Fix: Daly (`daly2`) packs with more than 32 cells showed temperature registers as cells 33 and up; those cells come from their own register block.
+* Fix: Renogy RBT12100LFP-BT, RBT12200LFP-BT and other models that count current in 0.1 A showed it 10× too small; undervoltage and temperature warnings (register 5107) now set `problem`.
+* Fix: JBD boards that count in 100 mA (FET bit 7, or humidity byte 0x88) showed current and capacities 10× too small; MOSFET states read off when heating or factory-mode bits were set.
+* Fix: JK 32S-layout temperatures: probes 3 and 4 were the app's T4/T5; T3..T5 now appear only when the BMS flags them, as in the JK app.
+* Fix: Seplos V3 (BLE) multi-pack setups showed only the first pack's cells, and power-board temperature, short-circuit latch and cell failure alarms did not set `problem`.
+* ANT: cell voltages drop the active balancer's error bits (which read as 8 V or more); protections set `problem`; new sensors: balancer temperature, total charged/discharged, protection and status flags, BMS uptime.
+* `cell_capacity_estimator`: Home Assistant sensors (and GUI rows) for each cell's capacity, the imbalance at full, and whether the weakest cell or the imbalance limits the pack. A charge or discharge in progress survives a restart.
 * The discharge limit (0 %) also fires under load: the lowest cell at 2.75 V or less for 30 s at up to 0.2C.
 * ANT (BLE): `tools/ant_settings.py` reads and writes settings registers (capacity, undervoltage protection, shutdown voltage).
 * `soh_estimator`: a charge also ends full with only the highest cell at 3.45 V or more, so Qmax and SoH include a pack's imbalance.
 * `SoC (batmon)` counts against the usable capacity measured between a charge limit and a discharge limit until there is a Qmax estimate.
 * Usable capacity: a span runs between the furthest points past each limit, so a pack that goes deeper after its 0 % still counts in full.
 * `soh_estimator`: a rest near empty (every cell below the plateau) anchors after 60 minutes instead of 90.
-* ANT (BLE): `tools/ant_settings.py --command` sends a command register, e.g. 0x002C to save written settings.
+* ANT (BLE): `tools/ant_settings.py --command save` stores written settings in flash; `--command reset` reboots the BMS.
 * SoC gauge error and `SoC (batmon)`: also 0 % at a rest of 10 min or more with the lowest cell at 2.95 V or less, below the end of the OCV curve.
 * With `soh_estimator`: a `SoC (batmon)` sensor, set at each SoC gauge check point and counted between them against the Qmax estimate, or `capacity:` until there is one.
 * SoC gauge error: also checked, as 100 %, when a charge ends with the highest cell held at 3.45 V or more for 3 min, so packs not balanced at the top get it too.
