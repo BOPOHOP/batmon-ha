@@ -152,6 +152,8 @@ Add an entry under `devices` for each BMS. The add-on reads all of them.
 * `ble_request_timeout`: seconds an `aiobmsble` device (`felicity`, `daly_ble`, any tag from
   [Supported BLE Devices](#supported-ble-devices)) gets to answer, default 5. Raise it (e.g. `12`) if a device times
   out in `_await_msg`. Applies to all such devices; a silent device can take up to twice this value to give up.
+* `aiobmsble_auto_update`: download the newest `aiobmsble` at every start (add-on and Docker image), default off.
+  Enable it for a device the bundled version does not support yet.
 * `invert_current`: flip the current sign. Normally discharge is positive.
 * `expire_values_after`: seconds after which a sensor shows "Unavailable".
 * `watchdog`: exit on too many errors. Enable the HA watchdog so the add-on restarts.
@@ -164,6 +166,11 @@ Add an entry under `devices` for each BMS. The add-on reads all of them.
   ESPHome proxy. Only useful with several proxies.
 * `influxdb_host`, `influxdb_username`, `influxdb_password`, `influxdb_database`, `influxdb_ssl`,
   `influxdb_verify_ssl`: write samples to InfluxDB, see [doc/InfluxDB.md](doc/InfluxDB.md).
+* `fugu_adv_key`, `fugu_adv_bms`, `fugu_adv_adapter`, `fugu_adv_interval_ms`: broadcast one BMS's samples as
+  authenticated BLE advertisements, which Fugu MPPT chargers in range use while MQTT is down. `fugu_adv_key` (32 to 64 hex
+  digits, the charger's `ble.conf::bms_adv_key`) turns it on; `fugu_adv_bms` names the device (not needed with one),
+  `fugu_adv_adapter` the controller (`hci0`, default), `fugu_adv_interval_ms` the advert interval (100). Frame format:
+  `bmslib/adv_broadcast.py`.
 * `gui`, `gui_port`, `gui_push_period`, `gui_allow_direct`: web UI, off under HA. See [doc/GUI.md](doc/GUI.md).
 * `telemetry`: send anonymized samples to the developer, on by default. See [doc/Telemetry.md](doc/Telemetry.md).
 * `jk_settings`: show JK settings (BLE, firmware ≥ 11) in HA. A device's `settings_write` (`all` and/or a comma list of
@@ -198,11 +205,14 @@ Standalone on Linux, add your user to the `dialout` group. A network serial serv
 works as `adapter: tcp://192.168.1.108:8880` (raw TCP, set the baud rate on the server) or `rfc2217://host:port`.
 
 Types (baud rate in parentheses). Types with an address (`daly_uart`, `jbd_hv_uart`, `jk_pb_uart`, `seplos_uart`,
-`braunpwr_uart`, `renogy_uart`, `felicity_uart`) take it as `type:<addr>`; several packs on one bus then share the same
+`jk_pb_uart_passive`, `braunpwr_uart`, `renogy_uart`, `felicity_uart`) take it as `type:<addr>`; several packs on one bus then share the same
 `adapter:`, one entry each. The other types allow one pack per port.
 
 * `jk_uart` (115200): JK / Jikong UART protocol. Not for PB models.
 * `jk_pb_uart` (115200): JK-PB inverter BMS (PB1A16S, PB2A16S, …) on RS485-1. Address as set in the JK app, default 1.
+* `jk_pb_uart_passive` (115200): like `jk_pb_uart`, but listen-only, for a parallel group whose master BMS (address 0)
+  already polls the bus. One entry per pack, the master as `jk_pb_uart_passive:0`. No device info, no switches; see
+  [doc/dev/BMS_FACTSHEET.md](doc/dev/BMS_FACTSHEET.md).
 * `daly_uart` (9600): Daly. Address is the board number, see below.
 * `jbd_uart` (9600): JBD / Xiaoxiang / LLT, TTL header or RS485.
 * `jbd_hv_uart` (9600): JBD / LWS high-voltage BMS (HVBMS, up to 200 cells). Default address 1

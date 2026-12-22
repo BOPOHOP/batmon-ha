@@ -1,7 +1,7 @@
 name: "Batmon"
 description: "Monitor various BMS over bluetooth"
 url: https://github.com/fl4p/batmon-ha
-version: "2.35"
+version: "2.39"
 slug: "batmon"
 init: false
 # Seconds the Supervisor waits after SIGTERM before it kills the container. The
@@ -147,6 +147,11 @@ schema:
   # Necessarily global: aiobmsble holds it on the class (#415).
   ble_request_timeout: "float(0.5,120)?"
 
+  # Fetch the newest aiobmsble release at every start and use it if
+  # bmslib/aiobmsble_check.py passes; otherwise (and offline) the bundled one
+  # runs. See aiobmsble_update() in addon_main.sh.
+  aiobmsble_auto_update: "bool?"
+
   bt_power_cycle: "bool?"
 
   # Last-resort recovery: power-cycle the controller when reconnecting one BMS
@@ -196,6 +201,10 @@ schema:
   influxdb_database: "str?"
 
   telemetry: "bool?"
+  fugu_adv_key: "password?"
+  fugu_adv_bms: "str?"
+  fugu_adv_adapter: "str?"
+  fugu_adv_interval_ms: "int(100,10240)?"
 
   # Experimental: estimate the per-cell resistance of LiFePO4 packs from the
   # sampled current and cell voltages, published as a `cell_resistance` sensor
